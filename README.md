@@ -7,7 +7,7 @@ Bytebase through plain Bash commands, no MCP registration.
 ```
 agent ──Bash──▶ bbcli api SQLService/Query ──Connect JSON + Bearer──▶ bytebase.v1 API
                        │
-        OAuth2 login / auto-refresh / retry, one round trip per command
+        login / auto-refresh / retry (browser logins go through /mcp)
         bbcli search / bbcli skill — offline, embedded catalog & guides
 ```
 
@@ -16,9 +16,21 @@ agent ──Bash──▶ bbcli api SQLService/Query ──Connect JSON + Bearer
 `bbcli api` speaks the [Connect JSON protocol](https://connectrpc.com/docs/protocol)
 directly to Bytebase's v1 API (`POST {server}/bytebase.v1.{Service}/{Method}`).
 Bytebase serves all v1 services as Connect handlers on its main HTTP port
-(`backend/server/grpc_routes.go`), and the connect auth interceptor accepts the
-same OAuth2 audience the `/mcp` endpoint does — so bbcli needs no MCP layer,
-no session, one HTTP round trip per command.
+(`backend/server/grpc_routes.go`).
+
+Which path a call takes depends on how you logged in; the commands and their
+output are the same:
+
+| Login | Path | Limits |
+|---|---|---|
+| Service account | v1 API directly, one round trip | The account's roles |
+| Browser | The server's `/mcp` endpoint (`call_api` tool), with a session opened and closed per command | Your roles, plus the workspace's MCP policy |
+
+Bytebase 3.22 and later refuse browser-login tokens on the v1 API, so `/mcp`
+is the only way to act as yourself. It requires the server's External URL to be
+set, an admin can turn it off or make it read-only (Integration > MCP > Access
+policy), and Bytebase keeps some methods closed to it. bbcli is still not
+registered as an MCP server with any agent.
 
 `bbcli search` and `bbcli skill` are fully offline: the OpenAPI catalog and
 the task guides are vendored under `vendor/bytebase/` (copied from
@@ -365,7 +377,7 @@ cargo build && python3 scripts/e2e_test.py   # end-to-end against a mock Connect
 ```
 
 The E2E script spins up an in-process mock of the OAuth2 endpoints and a
-Connect endpoint, and verifies the full lifecycle: login (registration + PKCE
+Connect endpoint and `/mcp`, and verifies the full lifecycle: login (registration + PKCE
 + code exchange), `api` calls (args/args-file/error propagation), the friendly
 commands (`query` resolution and truncation, `schema` summary vs drill-down,
 the `change propose` chain stopping at the plan), 401-triggered refresh and

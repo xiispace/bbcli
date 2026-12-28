@@ -6,16 +6,23 @@
 //! `POST {server}/bytebase.v1.{Service}/{Method}` with a protojson body — so
 //! no MCP session, no JSON-RPC envelope, one round trip per command.
 //!
+//! That path is open to service accounts only. Since 3.22 the connect auth
+//! interceptor refuses browser-login (OAuth) tokens, which are bound to
+//! `/mcp`; those calls go through its `call_api` tool instead (see `mcp`).
+//! The credential decides, and `call` hides the difference: same arguments,
+//! same result, same errors. Older servers accept OAuth tokens at `/mcp` too,
+//! so there is no version check.
+//!
 //! Refreshes run under the token file's exclusive lock, held across the
 //! whole read-refresh-write sequence (see `store::edit_tokens`), which is
 //! what lets concurrent bbcli processes share one credential despite the
-//! server's single-use refresh-token rotation. The connect auth interceptor
-//! accepts both `bb.user.access` and `bb.oauth2.access` audiences.
+//! server's single-use refresh-token rotation.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+use crate::mcp;
 use crate::oauth::OAuth2Client;
 use crate::store::{self, Credentials, Grant};
 
@@ -40,7 +47,24 @@ pub struct ApiClient {
     /// way instead of re-threading the provenance through each command.
     source: String,
     creds: Mutex<Credentials>,
+    /// The MCP session of a browser login, opened by its first call. Never
+    /// set for a service account.
+    mcp_session: Mutex<Option<mcp::Session>>,
 }
+
+/// The server has no such method: it is older or newer than the caller
+/// assumes. A type of its own so a caller with a fallback can tell it from a
+/// refusal without matching on text.
+#[derive(Debug)]
+pub struct UnknownMethod(String);
+
+impl std::fmt::Display for UnknownMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnknownMethod {}
 
 impl ApiClient {
     /// Loads credentials for `server` from the shared token file. `source`
@@ -61,6 +85,7 @@ impl ApiClient {
             source: source.to_string(),
             oauth,
             creds: Mutex::new(creds),
+            mcp_session: Mutex::new(None),
         })
     }
 
@@ -96,20 +121,19 @@ impl ApiClient {
     pub async fn call(&self, method: &str, args: &Value) -> Result<Value> {
         let path = method_path(method)?;
         self.ensure_fresh().await?;
-        let mut resp = self.post(&path, args).await?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.refresh()
-                .await
-                .context("refreshing access token after 401")?;
-            resp = self.post(&path, args).await?;
+        if matches!(self.creds.lock().await.grant, Grant::OAuth { .. }) {
+            return self.call_via_mcp(method, &path, args).await;
         }
+        // The header is required by the Connect protocol for JSON requests.
+        let headers = [("connect-protocol-version", "1".to_string())];
+        let resp = self.post(&path, args, &headers).await?;
         let status = resp.status();
         let body = resp
             .text()
             .await
             .context("failed to read API response body")?;
         if !status.is_success() {
-            bail!("{}", connect_error(status, &path, &body));
+            return Err(call_error(status, &path, &body, recovery_hint));
         }
         if body.trim().is_empty() {
             return Ok(Value::Null);
@@ -123,16 +147,111 @@ impl ApiClient {
         self.creds.lock().await.expires_at - store::unix_now()
     }
 
-    async fn post(&self, path: &str, args: &Value) -> Result<reqwest::Response> {
+    /// `call` for a browser login: the same request, relayed by `call_api`.
+    async fn call_via_mcp(&self, method: &str, path: &str, args: &Value) -> Result<Value> {
+        let (service, m) = parse_method(method)?;
+        let session = self.mcp_session().await?;
+        let resp = self
+            .post(
+                mcp::PATH,
+                &mcp::call_api(service, m, args),
+                &mcp_headers(Some(&session)),
+            )
+            .await?;
+        let reply = match mcp::parse_api_reply(&mcp_body(resp).await?)? {
+            mcp::Reply::Api(reply) => reply,
+            mcp::Reply::UnknownOperation(text) => {
+                let hint = recovery_hint(Some("unimplemented")).unwrap_or_default();
+                return Err(UnknownMethod(format!("{method}: {text}\n  {hint}")).into());
+            }
+        };
+        if !reply.status.is_success() {
+            let body = reply.body.to_string();
+            return Err(call_error(reply.status, path, &body, mcp_hint));
+        }
+        Ok(reply.body)
+    }
+
+    /// The open session, or a new one. The handshake costs two round trips,
+    /// so a command that chains calls pays it once.
+    async fn mcp_session(&self) -> Result<mcp::Session> {
+        let mut slot = self.mcp_session.lock().await;
+        if let Some(session) = &*slot {
+            return Ok(session.clone());
+        }
+        let resp = self
+            .post(mcp::PATH, &mcp::initialize(), &mcp_headers(None))
+            .await?;
+        let id = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let session = mcp::parse_session(id, &mcp_body(resp).await?)?;
+        *slot = Some(session.clone());
+        let resp = self
+            .post(mcp::PATH, &mcp::initialized(), &mcp_headers(Some(&session)))
+            .await?;
+        mcp_body(resp).await?;
+        Ok(session)
+    }
+
+    /// Ends the MCP session, if a call opened one. The server otherwise keeps
+    /// it for an hour, and an agent runs many one-call commands. Best effort:
+    /// the command's own outcome is already decided.
+    pub async fn close(&self) {
+        let Some(session) = self.mcp_session.lock().await.take() else {
+            return;
+        };
+        if session.id.is_none() {
+            return;
+        }
+        let token = self.creds.lock().await.access_token.clone();
+        let mut req = self
+            .http
+            .delete(format!("{}{}", self.oauth.server, mcp::PATH))
+            .timeout(std::time::Duration::from_secs(3))
+            .bearer_auth(token);
+        for (name, value) in mcp_headers(Some(&session)) {
+            req = req.header(name, value);
+        }
+        let _ = req.send().await;
+    }
+
+    /// Posts JSON, refreshing the token and replaying once on a 401: that is
+    /// refused before anything runs, so the replay cannot repeat an effect.
+    async fn post(
+        &self,
+        path: &str,
+        body: &Value,
+        headers: &[(&'static str, String)],
+    ) -> Result<reqwest::Response> {
+        let resp = self.post_once(path, body, headers).await?;
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(resp);
+        }
+        self.refresh()
+            .await
+            .context("refreshing access token after 401")?;
+        self.post_once(path, body, headers).await
+    }
+
+    async fn post_once(
+        &self,
+        path: &str,
+        body: &Value,
+        headers: &[(&'static str, String)],
+    ) -> Result<reqwest::Response> {
         let token = self.creds.lock().await.access_token.clone();
         let mut req = self
             .http
             .post(format!("{}{path}", self.oauth.server))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            // Required by the Connect protocol for JSON requests.
-            .header("connect-protocol-version", "1")
             .bearer_auth(token)
-            .body(serde_json::to_string(args)?);
+            .body(serde_json::to_string(body)?);
+        for (name, value) in headers {
+            req = req.header(*name, value);
+        }
         if let Some(t) = self.timeout {
             req = req.timeout(t);
         }
@@ -209,6 +328,38 @@ impl ApiClient {
     }
 }
 
+fn mcp_headers(session: Option<&mcp::Session>) -> Vec<(&'static str, String)> {
+    // Both types are mandatory: the server answers 400 to anything less.
+    let mut headers = vec![("accept", "application/json, text/event-stream".to_string())];
+    if let Some(session) = session {
+        headers.push(("mcp-protocol-version", session.protocol_version.clone()));
+        if let Some(id) = &session.id {
+            headers.push(("mcp-session-id", id.clone()));
+        }
+    }
+    headers
+}
+
+/// The body of an MCP response, or its HTTP-level refusal as an error.
+async fn mcp_body(resp: reqwest::Response) -> Result<String> {
+    let status = resp.status();
+    let body = resp.text().await.context(
+        "failed to read the MCP response — the server may still have executed the call; \
+         check its status before retrying",
+    )?;
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        bail!(
+            "HTTP {status} from {}: {}\n  credentials are not usable: run `bbcli login` again",
+            mcp::PATH,
+            body.trim()
+        );
+    }
+    if !status.is_success() {
+        bail!("{}", connect_error(status, mcp::PATH, &body, mcp_hint));
+    }
+    Ok(body)
+}
+
 /// Exchanges a service account's key for an access token through
 /// `AuthService/Login` — the same call the Bytebase UI makes, with the key in
 /// the password field and `web: false` so the token comes back in the body
@@ -239,7 +390,7 @@ pub async fn service_account_login(
     if !status.is_success() {
         bail!(
             "service account login for {email} failed: {}",
-            connect_error_with(status, PATH, &body, service_account_hint)
+            connect_error(status, PATH, &body, service_account_hint)
         );
     }
     let v: Value = serde_json::from_str(&body).context("failed to parse login response")?;
@@ -285,6 +436,30 @@ fn jwt_exp(token: &str) -> Option<i64> {
         .as_i64()
 }
 
+/// A failed API call as an error, typed when the method does not exist.
+fn call_error(
+    status: reqwest::StatusCode,
+    path: &str,
+    body: &str,
+    hint: fn(Option<&str>) -> Option<&'static str>,
+) -> anyhow::Error {
+    let text = connect_error(status, path, body, hint);
+    let code = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("code")?.as_str().map(str::to_string));
+    // An unknown route is a bare 404 from the HTTP router; a missing resource
+    // is a 404 too, but carries the Connect code `not_found`.
+    let unknown = match code.as_deref() {
+        Some(code) => code == "unimplemented",
+        None => status == reqwest::StatusCode::NOT_FOUND,
+    };
+    if unknown {
+        UnknownMethod(text).into()
+    } else {
+        anyhow!(text)
+    }
+}
+
 /// Renders a Connect error body into one actionable line.
 ///
 /// A Connect error is `{"code": "permission_denied", "message": "...",
@@ -293,13 +468,10 @@ fn jwt_exp(token: &str) -> Option<i64> {
 /// request, or request access, and `details` names the resource that was
 /// refused. Both are preserved here so the caller does not have to infer
 /// intent from prose.
-fn connect_error(status: reqwest::StatusCode, path: &str, body: &str) -> String {
-    connect_error_with(status, path, body, recovery_hint)
-}
-
-/// `connect_error` with the hint table swapped. Used where the generic hint
-/// would send the reader to the wrong fix.
-fn connect_error_with(
+///
+/// `hint` maps the code to a next step; callers pass their own table where
+/// the generic one would send the reader to the wrong fix.
+fn connect_error(
     status: reqwest::StatusCode,
     path: &str,
     body: &str,
@@ -351,6 +523,20 @@ fn recovery_hint(code: Option<&str>) -> Option<&'static str> {
         "deadline_exceeded" | "unavailable" => "transient server-side failure: retrying may work",
         _ => return None,
     })
+}
+
+/// Hints for a browser login's calls. A workspace can close methods to `/mcp`
+/// whatever the account's role, so `permission_denied` has a second cause that
+/// requesting a role does not fix.
+fn mcp_hint(code: Option<&str>) -> Option<&'static str> {
+    match code {
+        Some("permission_denied") => Some(
+            "if the message names MCP, the workspace does not allow this method for browser \
+             logins: ask the user. Otherwise the account lacks the required role: see \
+             `bbcli skill grant-permission`",
+        ),
+        _ => recovery_hint(code),
+    }
 }
 
 /// Hints for a failed service-account login. The generic `unauthenticated`
@@ -418,7 +604,7 @@ mod tests {
     #[test]
     fn a_rejected_service_key_never_points_at_a_browser_login() {
         let body = r#"{"code": "unauthenticated", "message": "invalid email or password"}"#;
-        let msg = connect_error_with(
+        let msg = connect_error(
             reqwest::StatusCode::UNAUTHORIZED,
             "/p",
             body,
@@ -426,6 +612,23 @@ mod tests {
         );
         assert!(msg.contains("--service-account"), "{msg}");
         assert!(!msg.contains("run `bbcli login` again"), "{msg}");
+    }
+
+    /// The database lookup falls back only when the method is missing. Taking
+    /// a missing resource or a refusal for that would hide the real answer
+    /// behind a second, unrelated failure.
+    #[test]
+    fn only_a_missing_method_is_an_unknown_method() {
+        let unknown = |status, body: &str| {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            call_error(status, "/p", body, recovery_hint).is::<UnknownMethod>()
+        };
+        assert!(unknown(404, "Not Found"));
+        assert!(unknown(404, r#"{"message": "Not Found"}"#));
+        assert!(unknown(501, r#"{"code": "unimplemented"}"#));
+        assert!(!unknown(404, r#"{"code": "not_found"}"#));
+        assert!(!unknown(403, r#"{"code": "permission_denied"}"#));
+        assert!(!unknown(502, "bad gateway"));
     }
 
     #[test]

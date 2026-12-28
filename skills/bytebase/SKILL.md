@@ -5,8 +5,8 @@ description: Interact with a Bytebase server via the bbcli CLI — query databas
 
 # Bytebase via bbcli
 
-`bbcli` calls the Bytebase v1 API directly (Connect protocol); OAuth2 tokens
-and refresh are handled automatically. `search` and `skill` are offline and
+`bbcli` calls the Bytebase v1 API; tokens and refresh are handled
+automatically. `search` and `skill` are offline and
 need no login.
 
 ## Prerequisites
@@ -182,7 +182,7 @@ next step, so read it rather than the prose:
 | Code | What to do |
 |---|---|
 | `unauthenticated` | Ask the user to re-run `bbcli login` (for a service account: with `--service-account` and a current key — it was likely rotated). Do not retry. |
-| `permission_denied` | The account lacks the role — see `bbcli skill grant-permission`. Do not retry as-is. |
+| `permission_denied` | If the message names MCP, the workspace does not allow that method for browser logins, and a role will not help: tell the user. Otherwise the account lacks the role — see `bbcli skill grant-permission`. Do not retry as-is. |
 | `invalid_argument` | Re-check fields with `bbcli search --operation-id <Service/Method>`. |
 | `not_found` | The resource name is wrong; list the parent collection to get a real one. |
 | `unimplemented` | The server is older or newer than the embedded catalog (`bbcli --version`). |

@@ -2,11 +2,12 @@
 """End-to-end test for bbcli against an in-process mock Bytebase server.
 
 The mock speaks the Connect JSON protocol (POST /bytebase.v1.Svc/Method with
-Bearer auth and connect-protocol-version), like the real server's connect
-handlers. Covers, in order:
+Bearer auth and connect-protocol-version) and the /mcp endpoint's call_api,
+like the real server. Covers, in order:
   1. login: RFC 7591 registration -> PKCE authorize redirect -> loopback
      callback -> authorization-code exchange -> token file written
-  2. api: direct Connect call, args and --args-file, error propagation
+  2. api: relayed through /mcp for a browser login (the mock, like servers
+     since 3.22, refuses OAuth tokens on the v1 API), args and --args-file, error propagation
   2a. friendly commands: query / schema / change propose -- database
       resolution (tiered, ambiguous, full resource name), row flattening and
       truncation, schema summary vs table drill-down, and the
@@ -21,7 +22,7 @@ handlers. Covers, in order:
      file's newer token instead of burning the dead one
   5. logout: server-side revoke + local removal
   6. service account: key on stdin -> AuthService/Login -> stored grant,
-     renewal by re-login (proactive and after 401), wrong key never echoed,
+     direct Connect calls that never touch /mcp, renewal by re-login (proactive and after 401), wrong key never echoed,
      logout says the key is still valid
 
 Usage: python3 scripts/e2e_test.py [path-to-bbcli]
@@ -54,6 +55,8 @@ def make_mock():
         # base64 encoding and --reason are asserted against these.
         "sheet_content": None, "plan_description": None,
         "sa_logins": 0,
+        # Open MCP sessions (every command must close its own) and /mcp posts.
+        "mcp_sessions": [], "mcp_posts": 0,
     }
     return httpd
 
@@ -168,7 +171,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    # Set while `call_api` relays a request: the reply is captured for the MCP
+    # envelope instead of being written to the socket.
+    relayed = None
+
     def _json(self, code, obj, headers=None):
+        if self.relayed is not None:
+            self.relayed.append((code, obj))
+            return
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
@@ -191,7 +201,70 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._json(404, {"code": "not_found", "message": "not found"})
 
+    def do_DELETE(self):
+        assert self.path == "/mcp", self.path
+        self.server.state["mcp_sessions"].remove(self.headers["Mcp-Session-Id"])
+        self.send_response(204)
+        self.end_headers()
+
+    def mcp(self, msg):
+        """The stateful /mcp endpoint, reduced to the handshake and call_api."""
+        state = self.server.state
+        state["mcp_posts"] += 1
+        if not self.bearer_current():
+            self._json(401, {"error": "invalid_token"})
+            return
+        accept = self.headers.get("Accept", "")
+        assert "application/json" in accept and "text/event-stream" in accept, accept
+        if msg["method"] == "initialize":
+            sid = f"sess_{state['mcp_posts']}"
+            state["mcp_sessions"].append(sid)
+            self._sse({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                "protocolVersion": msg["params"]["protocolVersion"]}},
+                {"Mcp-Session-Id": sid})
+            return
+        # The real server refuses calls outside a session.
+        assert self.headers.get("Mcp-Session-Id") in state["mcp_sessions"], dict(self.headers)
+        assert self.headers.get("Mcp-Protocol-Version"), dict(self.headers)
+        if msg["method"] == "notifications/initialized":
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        assert msg["method"] == "tools/call" and msg["params"]["name"] == "call_api", msg
+        call = msg["params"]["arguments"]
+        self.relayed = []
+        self.api("/bytebase.v1." + call["operationId"], json.dumps(call["body"]))
+        (code, obj), self.relayed = self.relayed[0], None
+        if code == 404 and "code" not in obj:
+            text = f"unknown operation {call['operationId']}, use search_api to find valid operations"
+            self._sse({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                "isError": True, "content": [{"type": "text", "text": text}]}})
+            return
+        out = {"status": code, "response": obj}
+        if code >= 400:
+            out["error"] = obj["message"]
+        self._sse({"jsonrpc": "2.0", "id": msg["id"], "result": {"structuredContent": out}})
+
+    def _sse(self, obj, headers=None):
+        body = f"event: message\ndata: {json.dumps(obj)}\n\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
     def authed(self):
+        # Since 3.22 the v1 API refuses browser-login tokens outright; they
+        # only work relayed through /mcp.
+        if self.relayed is None and self.bearer_current() and \
+                self.headers["Authorization"].startswith("Bearer at_"):
+            return False
+        return self.bearer_current()
+
+    def bearer_current(self):
         return self.headers.get("Authorization") == f"Bearer {self.server.state['access']}"
 
     def require_auth(self):
@@ -205,7 +278,9 @@ class Handler(BaseHTTPRequestHandler):
         state = self.server.state
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length).decode()
-        if self.path == "/api/oauth2/register":
+        if self.path == "/mcp":
+            self.mcp(json.loads(body))
+        elif self.path == "/api/oauth2/register":
             req = json.loads(body)
             assert req["client_name"], "client_name required"
             assert req["token_endpoint_auth_method"] == "none"
@@ -243,7 +318,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Length", "0")
             self.end_headers()
-        elif self.path == "/bytebase.v1.AuthService/Login":
+        else:
+            self.api(self.path, body)
+
+    def api(self, path, body):
+        """One v1 API method, called directly or relayed by call_api."""
+        state = self.server.state
+        if path == "/bytebase.v1.AuthService/Login":
             # Unauthenticated, like the real handler; service accounts send
             # their key as the password and web=false to get the token back
             # in the body.
@@ -255,33 +336,33 @@ class Handler(BaseHTTPRequestHandler):
             state["sa_logins"] += 1
             state["access"] = fake_jwt(int(time.time()) + 3600 + state["sa_logins"])
             self._json(200, {"token": state["access"]})
-        elif self.path == "/bytebase.v1.MockService/Echo":
+        elif path == "/bytebase.v1.MockService/Echo":
             if not self.authed():
                 self._json(401, {"code": "unauthenticated", "message": "invalid token"})
                 return
-            assert self.headers.get("Connect-Protocol-Version") == "1", "missing connect-protocol-version"
+            if self.relayed is None:
+                assert self.headers.get("Connect-Protocol-Version") == "1", "missing connect-protocol-version"
             assert "application/json" in self.headers.get("Content-Type", ""), self.headers
             msg = json.loads(body)
             if msg.get("fail"):
                 self._json(400, {"code": "invalid_argument", "message": msg["fail"]})
                 return
             self._json(200, {"echo": msg})
-        elif self.path == "/bytebase.v1.ActuatorService/GetActuatorInfo":
+        elif path == "/bytebase.v1.ActuatorService/GetActuatorInfo":
             # auth-exempt health endpoint
             self._json(200, {"version": "mock-1"})
-        elif self.path == "/bytebase.v1.SQLService/SearchQueryHistories":
-            if not self.authed():
-                self._json(401, {"code": "unauthenticated", "message": "invalid token"})
+        elif path == "/bytebase.v1.UserService/GetCurrentUser":
+            if not self.require_auth():
                 return
-            self._json(200, {"queryHistories": []})
-        elif self.path == "/bytebase.v1.WorkspaceService/GetWorkspace":
+            self._json(200, {"name": "users/me@example.com"})
+        elif path == "/bytebase.v1.WorkspaceService/GetWorkspace":
             if not self.require_auth():
                 return
             # Only the wildcard is answered: the real server accepts `-` here
             # and this is the one call that turns a credential into an id.
             assert json.loads(body).get("name") == "workspaces/-", body
             self._json(200, {"name": WORKSPACE, "title": "Test workspace"})
-        elif self.path == "/bytebase.v1.DatabaseService/ListDatabases":
+        elif path == "/bytebase.v1.DatabaseService/ListDatabases":
             if not self.require_auth():
                 return
             msg = json.loads(body)
@@ -290,7 +371,7 @@ class Handler(BaseHTTPRequestHandler):
             # so accepting it in the mock would hide the bug.
             assert msg.get("parent") == WORKSPACE, msg
             self._json(200, {"databases": filter_databases(msg.get("filter", ""))})
-        elif self.path == "/bytebase.v1.DatabaseService/GetDatabase":
+        elif path == "/bytebase.v1.DatabaseService/GetDatabase":
             if not self.require_auth():
                 return
             name = json.loads(body).get("name", "")
@@ -299,7 +380,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(404, {"code": "not_found", "message": f"no database {name}"})
             else:
                 self._json(200, match)
-        elif self.path == "/bytebase.v1.SQLService/Query":
+        elif path == "/bytebase.v1.SQLService/Query":
             if not self.require_auth():
                 return
             msg = json.loads(body)
@@ -318,7 +399,7 @@ class Handler(BaseHTTPRequestHandler):
                 "rows": query_rows(msg["limit"]),
                 "latency": "0.012s",
             }]})
-        elif self.path == "/bytebase.v1.DatabaseService/GetDatabaseMetadata":
+        elif path == "/bytebase.v1.DatabaseService/GetDatabaseMetadata":
             if not self.require_auth():
                 return
             msg = json.loads(body)
@@ -328,7 +409,7 @@ class Handler(BaseHTTPRequestHandler):
                 # `schema == "x"` exactly -- the client must have dropped it.
                 assert "schema ==" not in msg.get("filter", ""), msg
             self._json(200, metadata_response(msg["name"], msg.get("filter", "")))
-        elif self.path == "/bytebase.v1.SheetService/CreateSheet":
+        elif path == "/bytebase.v1.SheetService/CreateSheet":
             if not self.require_auth():
                 return
             msg = json.loads(body)
@@ -337,7 +418,7 @@ class Handler(BaseHTTPRequestHandler):
                 msg["sheet"]["content"], validate=True
             ).decode()
             self._json(200, {"name": "projects/hr/sheets/1"})
-        elif self.path == "/bytebase.v1.PlanService/CreatePlan":
+        elif path == "/bytebase.v1.PlanService/CreatePlan":
             if not self.require_auth():
                 return
             msg = json.loads(body)
@@ -349,11 +430,11 @@ class Handler(BaseHTTPRequestHandler):
             assert spec["changeDatabaseConfig"]["sheet"] == "projects/hr/sheets/1", spec
             state["plan_description"] = msg["plan"].get("description")
             self._json(200, {"name": "projects/hr/plans/1"})
-        elif self.path == "/bytebase.v1.PlanService/RunPlanChecks":
+        elif path == "/bytebase.v1.PlanService/RunPlanChecks":
             if not self.require_auth():
                 return
             self._json(200, {})
-        elif self.path == "/bytebase.v1.PlanService/GetPlanCheckRun":
+        elif path == "/bytebase.v1.PlanService/GetPlanCheckRun":
             if not self.require_auth():
                 return
             assert json.loads(body)["name"] == "projects/hr/plans/1/planCheckRun", body
@@ -361,7 +442,8 @@ class Handler(BaseHTTPRequestHandler):
                              "results": [{"status": "SUCCESS", "title": "ok"},
                                          {"status": "WARNING", "title": "no index"}]})
         else:
-            self._json(404, {"code": "not_found", "message": f"no such endpoint {self.path}"})
+            # A router's 404, not a Connect error: it carries no code.
+            self._json(404, {"message": "Not Found"})
 
 
 def env():
@@ -530,7 +612,11 @@ def main():
         ok = run_cli("api", "MockService/Echo", "--args", '{"x": 1}')
         assert ok.stdout.lstrip().startswith("{"), ok.stdout
         assert f"MockService/Echo -> {base}" in ok.stderr, ok.stderr
-        print("   ok: echo, structured errors with recovery hint, target echo")
+        # The v1 API refuses this token (see `authed`), so all of the above went
+        # through /mcp -- and no command, failed ones included, left a session.
+        assert server.state["mcp_posts"] > 0, server.state
+        assert server.state["mcp_sessions"] == [], server.state
+        print("   ok: echo over /mcp, structured errors with recovery hint, target echo")
 
         # --- 2a) friendly commands: query / schema / change propose ---
         step("query (resolution, flattening, truncation)")
@@ -782,6 +868,7 @@ def main():
 
         # --- 6) service account ---
         step("service account: login, renewal, wrong key, logout")
+        mcp_posts = server.state["mcp_posts"]
         out = run_cli("login", "--context", base, "--as", "agent",
                       "--service-account", SA_EMAIL, stdin=SA_KEY + "\n")
         assert SA_KEY not in out.stdout + out.stderr, "key echoed by login"
@@ -793,6 +880,8 @@ def main():
         assert c["expires_at"] == exp, (c["expires_at"], exp)
         out = run_cli("api", "MockService/Echo", "--args", '{"sa": 1}').stdout
         assert json.loads(out) == {"echo": {"sa": 1}}, out
+        run_cli("config", "check")
+        assert server.state["mcp_posts"] == mcp_posts, "a service account calls the API directly"
         status = run_cli("status").stdout
         assert SA_EMAIL in status and "refresh token" not in status, status
         assert SA_KEY not in status, "status printed the key"

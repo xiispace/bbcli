@@ -2,13 +2,15 @@
 
 A CLI for a Bytebase server, built to be driven by coding agents (Claude Code
 and friends) through plain Bash. `bbcli api` speaks the [Connect JSON
-protocol](https://connectrpc.com/docs/protocol) straight to Bytebase's v1 API;
+protocol](https://connectrpc.com/docs/protocol) straight to Bytebase's v1 API,
+or relays the call through the server's `/mcp` endpoint for a browser login;
 `bbcli search` and `bbcli skill` serve a vendored API catalog and task guides
 offline. The agent learns the surface from `skills/bytebase/SKILL.md`, which
 `bbcli install-skill` writes into the agent's skills directory.
 
 Layout: `src/main.rs` (clap dispatch) → `src/client.rs` (Connect calls, token
-refresh) ← `src/oauth.rs` (registration, PKCE, token exchange) +
+refresh, choice of transport) ← `src/mcp.rs` (`call_api` messages) +
+`src/oauth.rs` (registration, PKCE, token exchange) +
 `src/store.rs` (locked credential/config files). `src/search.rs` reads the
 embedded OpenAPI catalog; `src/agent_skill.rs` installs the embedded skill.
 The friendly subcommands live one per file, each mirroring the upstream MCP
@@ -21,11 +23,17 @@ tool it stands in for: `src/resolve.rs` (database short name → resource name
 
 These are settled trade-offs, not gaps waiting to be filled.
 
-- **No MCP layer.** Bytebase serves every v1 service as a Connect handler on
-  its main HTTP port (`backend/server/grpc_routes.go`), and the connect auth
-  interceptor accepts the same OAuth2 audience the `/mcp` endpoint does. So
-  bbcli posts `/bytebase.v1.{Service}/{Method}` directly: no MCP session, no
-  JSON-RPC envelope, one round trip per command. bbcli is also deliberately
+- **The credential picks the transport.** A service account posts
+  `/bytebase.v1.{Service}/{Method}` directly (Bytebase serves every v1 service
+  as a Connect handler, `backend/server/grpc_routes.go`): one round trip, no
+  envelope. A browser login goes through `call_api` at `/mcp`, because since
+  3.22 `checkTokenAudience` (`backend/api/auth/auth.go`) refuses OAuth tokens
+  on the v1 API. Older servers take them at `/mcp` too, so there is no version
+  check and no fallback. `call_api` is the only MCP tool used: it relays the
+  v1 status and Connect body, so results, codes and hints stay the same on
+  both paths; the server's own `query_database` and kin would fork them.
+  Don't route service accounts through `/mcp` — that only adds the workspace's
+  MCP policy and three round trips. bbcli is also deliberately
   **not registered as an MCP server** with any agent host — a host that
   registers one loads every tool schema into the model's context on every
   turn. A skill loads lazily instead, and the agent shells out.
@@ -110,6 +118,17 @@ These are settled trade-offs, not gaps waiting to be filled.
   login stores the person's credentials under the same server URL and
   silently replaces the restricted identity. Its `expires_at` comes from the
   JWT's `exp`.
+
+- **An MCP session is opened per process and closed by the command.** The
+  server refuses `tools/call` before `initialize`, and keeps an abandoned
+  session for an hour, so every command that calls the server ends with
+  `ApiClient::close`, on failure too. No client capabilities are declared:
+  with them the server may stop mid-call to ask for a confirmation nobody is
+  there to answer.
+
+- **`GetWorkspace` proves nothing about a credential.** It answers without
+  one. `config check` uses `UserService/GetCurrentUser`, which needs a valid
+  token but no role.
 
 - **Refresh-token expiry is a local estimate.** The server issues 30-day
   refresh tokens (`backend/api/oauth2/oauth2.go: refreshTokenExpiry`) but does

@@ -1,13 +1,15 @@
 //! bbcli — CLI for a Bytebase server with OAuth2 auto-refresh.
 //!
-//! Calls the v1 API directly over the Connect JSON protocol (no MCP layer),
-//! and ships an offline API catalog plus task guides embedded from the same
-//! sources the MCP tools use. Designed to be driven by CLI agents (Claude
+//! Calls the v1 API over the Connect JSON protocol, or through the server's
+//! `/mcp` endpoint for browser logins, which newer servers accept nowhere else,
+//! and ships an offline API catalog embedded from the same source the MCP
+//! tools use. Designed to be driven by CLI agents (Claude
 //! Code, ...) — pair with the agent skill in `skills/bytebase/SKILL.md`.
 
 mod agent_skill;
 mod change;
 mod client;
+mod mcp;
 mod oauth;
 mod query;
 mod resolve;
@@ -296,7 +298,9 @@ async fn main() -> Result<()> {
             // global default), and a multi-step agent run has no other cheap
             // way to confirm it hit the environment it meant to. It goes to
             // stderr so stdout stays pure JSON for piping.
-            let result = client.call_announced(&method, &args).await?;
+            let result = client.call_announced(&method, &args).await;
+            client.close().await;
+            let result = result?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::Query {
@@ -326,7 +330,9 @@ async fn main() -> Result<()> {
                 project.as_deref(),
                 limit,
             )
-            .await?;
+            .await;
+            client.close().await;
+            let result = result?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::Schema {
@@ -347,7 +353,9 @@ async fn main() -> Result<()> {
                 table.as_deref(),
                 include,
             )
-            .await?;
+            .await;
+            client.close().await;
+            let result = result?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::Change { action } => match action {
@@ -375,7 +383,9 @@ async fn main() -> Result<()> {
                     project.as_deref(),
                     reason.as_deref(),
                 )
-                .await?;
+                .await;
+                client.close().await;
+                let result = result?;
                 println!("{}", serde_json::to_string_pretty(&result)?);
             }
         },
@@ -566,13 +576,15 @@ async fn config_check(
     let version = info.get("version").and_then(Value::as_str).unwrap_or("?");
 
     // Authenticated round trip; exercises the 401-refresh path if needed.
-    client
-        .call(
-            "SQLService/SearchQueryHistories",
-            &serde_json::json!({"pageSize": 1}),
-        )
+    // GetCurrentUser because it needs a valid credential but no role and no
+    // fields: GetWorkspace answers without any credential, and
+    // SearchQueryHistories rejects a request that names no project.
+    let user = client
+        .call("UserService/GetCurrentUser", &serde_json::json!({}))
         .await
-        .context("credential check failed")?;
+        .context("credential check failed");
+    client.close().await;
+    user?;
 
     let remaining = client.access_expires_in().await;
     println!("server:      {server} (source: {source})");
