@@ -2,8 +2,7 @@
 //! `instances/{i}/databases/{d}` resource name every v1 method wants, plus
 //! the data source id to read from.
 //!
-//! Mirrors upstream's `backend/api/mcp/tool_resolve.go` so the vendored task
-//! guides read without translation. The one rule that matters most is what it
+//! Mirrors upstream's `backend/api/mcp/tool_resolve.go`. The one rule that matters most is what it
 //! refuses to do: an input matching more than one database is an error listing
 //! every candidate, never a pick. A wrong guess here runs a statement against
 //! a database nobody named, and the agent cannot tell from the output that it
@@ -15,7 +14,10 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::client::ApiClient;
+use crate::client::{ApiClient, UnknownMethod};
+
+const SEARCH_DATABASES: &str = "DatabaseService/SearchDatabases";
+const LIST_DATABASES: &str = "DatabaseService/ListDatabases";
 
 /// A database narrowed to exactly one, with everything the callers need to
 /// build their own requests.
@@ -32,7 +34,7 @@ pub struct Resolved {
     pub data_source_id: String,
 }
 
-/// One database in a `ListDatabases` / `GetDatabase` response. Unknown fields
+/// One database in a `SearchDatabases` / `GetDatabase` response. Unknown fields
 /// are ignored, so a newer server does not break decoding.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -65,7 +67,7 @@ pub struct DataSource {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ListDatabasesResponse {
+struct DatabasesPage {
     #[serde(default)]
     databases: Vec<DatabaseEntry>,
     #[serde(default)]
@@ -109,15 +111,11 @@ pub async fn resolve(
             serde_json::from_value(resp).context("failed to parse the GetDatabase response")?;
         from_entry(&entry)
     } else {
-        // Resolved here rather than inside the listing so a miss can name the
-        // parent it actually searched; an agent falling back to `api` needs
-        // the concrete workspace, which the `-` wildcard will not give it.
-        let parent = current_workspace(client).await?;
         let filter = build_database_filter(database, instance, project);
-        let entries = list_databases(client, &parent, &filter).await?;
+        let (entries, list_command) = find_databases(client, &filter).await?;
         let matches = match_databases(&entries, database);
         match matches.len() {
-            0 => return Err(not_found_error(database, instance, project, &parent)),
+            0 => return Err(not_found_error(database, instance, project, &list_command)),
             1 => from_entry(matches[0]),
             _ => return Err(ambiguous_error(database, &matches)),
         }
@@ -167,34 +165,54 @@ async fn current_workspace(client: &ApiClient) -> Result<String> {
         })
 }
 
-/// Pages through `ListDatabases` until the server stops handing out tokens.
-async fn list_databases(
-    client: &ApiClient,
-    parent: &str,
-    filter: &str,
-) -> Result<Vec<DatabaseEntry>> {
-    let mut all = Vec::new();
-    let mut page_token = String::new();
-    loop {
-        let mut args = json!({
-            "parent": parent,
-            "pageSize": 1000,
-            "filter": filter,
-        });
-        if !page_token.is_empty() {
-            args["pageToken"] = json!(page_token);
+/// The databases matching `filter`, and the `api` call that lists them all,
+/// for the hint when none matched.
+///
+/// `SearchDatabases` covers every project the caller can read. Listing under
+/// the workspace needs `bb.databases.list` there, which project roles lack, so
+/// it is only the fallback for servers without the search (added in October 2026).
+async fn find_databases(client: &ApiClient, filter: &str) -> Result<(Vec<DatabaseEntry>, String)> {
+    match page_databases(client, SEARCH_DATABASES, json!({"filter": filter})).await {
+        Err(e) if e.is::<UnknownMethod>() => {
+            eprintln!("note: this server has no {SEARCH_DATABASES}; listing the workspace instead");
+            let parent = current_workspace(client).await?;
+            let args = json!({"parent": parent, "filter": filter});
+            let found = page_databases(client, LIST_DATABASES, args).await?;
+            // The parent is spelled out: `ListDatabases` refuses `workspaces/-`.
+            Ok((
+                found,
+                format!(
+                    "bbcli api {LIST_DATABASES} --args '{{\"parent\": \"{parent}\", \"pageSize\": 100}}'"
+                ),
+            ))
         }
+        found => Ok((
+            found?,
+            format!("bbcli api {SEARCH_DATABASES} --args '{{\"pageSize\": 100}}'"),
+        )),
+    }
+}
+
+/// Pages through `method` until the server stops handing out tokens.
+async fn page_databases(
+    client: &ApiClient,
+    method: &str,
+    mut args: Value,
+) -> Result<Vec<DatabaseEntry>> {
+    args["pageSize"] = json!(1000);
+    let mut all = Vec::new();
+    loop {
         let resp = client
-            .call_announced("DatabaseService/ListDatabases", &args)
+            .call_announced(method, &args)
             .await
-            .context("listing databases")?;
-        let page: ListDatabasesResponse =
-            serde_json::from_value(resp).context("failed to parse the ListDatabases response")?;
+            .context("looking up the database")?;
+        let page: DatabasesPage = serde_json::from_value(resp)
+            .with_context(|| format!("failed to parse the {method} response"))?;
         all.extend(page.databases);
         if page.next_page_token.is_empty() {
             return Ok(all);
         }
-        page_token = page.next_page_token;
+        args["pageToken"] = json!(page.next_page_token);
     }
 }
 
@@ -207,18 +225,20 @@ fn from_entry(entry: &DatabaseEntry) -> Resolved {
     }
 }
 
-/// True for exactly `instances/{i}/databases/{d}` with both ids non-empty.
+/// True for exactly `instances/{i}/databases/{d}`, optionally under
+/// `projects/{p}/` (an instance owned by a project), with every id non-empty.
 ///
 /// Anything looser (`instances/a`, `projects/p`, a bare name that happens to
 /// contain a slash) has to go through the listing, or the `GetDatabase` call
 /// would fail with a `not_found` that says nothing about the real problem.
 pub fn is_full_database_name(s: &str) -> bool {
     let parts: Vec<&str> = s.split('/').collect();
-    parts.len() == 4
-        && parts[0] == "instances"
-        && parts[2] == "databases"
-        && !parts[1].is_empty()
-        && !parts[3].is_empty()
+    let (project, rest) = match parts.as_slice() {
+        ["projects", project, rest @ ..] => (*project, rest),
+        rest => ("-", rest),
+    };
+    matches!(rest, ["instances", i, "databases", d] if !i.is_empty() && !d.is_empty())
+        && !project.is_empty()
 }
 
 /// The database id: the last segment of a full resource name, else the input
@@ -237,7 +257,7 @@ pub fn cel_escape(s: &str) -> String {
 }
 
 /// `name.contains("db")`, plus the `instance ==` / `project ==` terms the
-/// catalog documents for `ListDatabases`.
+/// catalog documents for both `SearchDatabases` and `ListDatabases`.
 pub fn build_database_filter(
     database: &str,
     instance: Option<&str>,
@@ -310,19 +330,15 @@ fn not_found_error(
     database: &str,
     instance: Option<&str>,
     project: Option<&str>,
-    parent: &str,
+    list_command: &str,
 ) -> anyhow::Error {
     let narrowed =
         instance.is_some_and(|s| !s.is_empty()) || project.is_some_and(|s| !s.is_empty());
     let hint = if narrowed {
         "try without --instance/--project".to_string()
     } else {
-        // The parent is spelled out because the `-` wildcard that resolved it
-        // is not accepted here: an agent copying this line gets a listing,
-        // not a `workspace mismatch`.
         format!(
-            "list them with `bbcli api DatabaseService/ListDatabases \
-             --args '{{\"parent\": \"{parent}\"}}'`"
+            "list them with `{list_command}`; databases this account cannot read are not listed"
         )
     };
     tool_error(
@@ -384,7 +400,7 @@ mod tests {
     /// a `GetDatabase` is legal. Anything shorter must not take that path — the
     /// call would 404 on a name the user never claimed was canonical.
     #[test]
-    fn only_a_four_segment_instances_databases_name_skips_the_listing() {
+    fn only_a_complete_database_name_skips_the_listing() {
         assert!(is_full_database_name("instances/a/databases/b"));
         assert!(!is_full_database_name("instances/a"));
         assert!(!is_full_database_name("projects/p"));
@@ -393,6 +409,24 @@ mod tests {
         assert!(!is_full_database_name("instances//databases/b"));
         assert!(!is_full_database_name("instances/a/databases/b/metadata"));
         assert!(!is_full_database_name("projects/p/instances/a"));
+        assert!(is_full_database_name("projects/p/instances/a/databases/b"));
+        assert!(!is_full_database_name("projects//instances/a/databases/b"));
+        assert!(!is_full_database_name("projects/p/databases/b"));
+    }
+
+    /// A project's own instance can hold a database with the same short name
+    /// as a shared one. Matching only the shared one would silently run SQL
+    /// against a database the caller may not have meant.
+    #[test]
+    fn a_project_instances_database_competes_on_its_short_name() {
+        let entry = |name: &str| -> DatabaseEntry {
+            serde_json::from_value(json!({"name": name})).unwrap()
+        };
+        let entries = [
+            entry("instances/a/databases/employee"),
+            entry("projects/p/instances/b/databases/employee"),
+        ];
+        assert_eq!(match_databases(&entries, "employee").len(), 2);
     }
 
     /// The tiers exist so an exact name wins outright. If they collapsed into
@@ -507,16 +541,10 @@ mod tests {
     /// exists, the many case lists what it found instead of choosing.
     #[test]
     fn refusals_name_every_candidate_or_the_way_to_list_them() {
-        let err = not_found_error("nope", None, None, "workspaces/ws1").to_string();
+        let err = not_found_error("nope", None, None, "bbcli api X/Y").to_string();
         assert!(err.starts_with("[DATABASE_NOT_FOUND]"), "{err}");
-        assert!(err.contains("ListDatabases"), "{err}");
-        // The concrete workspace, not the wildcard that resolved it: a real
-        // server refuses `workspaces/-` here with `workspace mismatch`, so a
-        // hint spelling the wildcard sends the agent at a call that cannot
-        // work and reads like a missing role.
-        assert!(err.contains("workspaces/ws1"), "{err}");
-        assert!(!err.contains("workspaces/-"), "{err}");
-        let narrowed = not_found_error("nope", Some("prod"), None, "workspaces/ws1").to_string();
+        assert!(err.contains("`bbcli api X/Y`"), "{err}");
+        let narrowed = not_found_error("nope", Some("prod"), None, "bbcli api X/Y").to_string();
         assert!(
             narrowed.contains("try without --instance/--project"),
             "{narrowed}"

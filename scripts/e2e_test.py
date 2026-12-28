@@ -57,6 +57,8 @@ def make_mock():
         "sa_logins": 0,
         # Open MCP sessions (every command must close its own) and /mcp posts.
         "mcp_sessions": [], "mcp_posts": 0,
+        # True plays a server older than SearchDatabases.
+        "no_search": False,
     }
     return httpd
 
@@ -362,9 +364,16 @@ class Handler(BaseHTTPRequestHandler):
             # and this is the one call that turns a credential into an id.
             assert json.loads(body).get("name") == "workspaces/-", body
             self._json(200, {"name": WORKSPACE, "title": "Test workspace"})
+        elif path == "/bytebase.v1.DatabaseService/SearchDatabases" and not state["no_search"]:
+            if not self.require_auth():
+                return
+            self._json(200, {"databases": filter_databases(json.loads(body).get("filter", ""))})
         elif path == "/bytebase.v1.DatabaseService/ListDatabases":
             if not self.require_auth():
                 return
+            # Upstream's reason for SearchDatabases: project roles cannot list
+            # a workspace, so a server that has the search must not get here.
+            assert state["no_search"], "listed the workspace although the search exists"
             msg = json.loads(body)
             # The concrete workspace, never the `-` wildcard: a real server
             # answers `permission_denied: workspace mismatch` for that here,
@@ -633,10 +642,7 @@ def main():
         assert result["rowCount"] == 2 and result["truncated"] is True, result
         assert result["latencyMs"] == 12, result
         # Every underlying call is attributable, exactly like `api`.
-        assert f"DatabaseService/ListDatabases -> {base}" in out.stderr, out.stderr
-        # The workspace lookup that precedes it is announced too, so the whole
-        # chain stays reproducible with `api`.
-        assert f"WorkspaceService/GetWorkspace -> {base}" in out.stderr, out.stderr
+        assert f"DatabaseService/SearchDatabases -> {base}" in out.stderr, out.stderr
         assert f"SQLService/Query -> {base}" in out.stderr, out.stderr
         assert 'resolved "employee" ->' in out.stderr, out.stderr
 
@@ -657,8 +663,20 @@ def main():
         out = run_cli("query", "instances/pg1/databases/employee", "SELECT 1", "--limit", "1")
         assert json.loads(out.stdout)["rowCount"] == 1, out.stdout
         assert "DatabaseService/GetDatabase ->" in out.stderr, out.stderr
-        assert "ListDatabases" not in out.stderr, out.stderr
-        assert "GetWorkspace" not in out.stderr, "a full name needs no workspace lookup"
+        assert "SearchDatabases" not in out.stderr, out.stderr
+
+        # A server without the search still resolves, by listing the workspace;
+        # the hint for a miss then names the call that works there.
+        server.state["no_search"] = True
+        out = run_cli("query", "employee", "SELECT 1", "--limit", "1")
+        assert json.loads(out.stdout)["database"] == "instances/pg1/databases/employee"
+        assert f"DatabaseService/ListDatabases -> {base}" in out.stderr, out.stderr
+        assert f"WorkspaceService/GetWorkspace -> {base}" in out.stderr, out.stderr
+        out = run_cli("query", "nope", "SELECT 1", expect_fail=True)
+        assert "[DATABASE_NOT_FOUND]" in out.stderr and WORKSPACE in out.stderr, out.stderr
+        server.state["no_search"] = False
+        out = run_cli("query", "nope", "SELECT 1", expect_fail=True)
+        assert "api DatabaseService/SearchDatabases" in out.stderr, out.stderr
 
         # The statement can come from stdin, like --args-file does for `api`.
         out = run_cli("query", "employee", "--file", "-", "--limit", "1", stdin="SELECT 1\n")
@@ -885,6 +903,11 @@ def main():
         status = run_cli("status").stdout
         assert SA_EMAIL in status and "refresh token" not in status, status
         assert SA_KEY not in status, "status printed the key"
+        # The fallback also reads the direct path's form of "no such method".
+        server.state["no_search"] = True
+        out = run_cli("query", "employee", "SELECT 1", "--limit", "1")
+        assert "DatabaseService/ListDatabases ->" in out.stderr, out.stderr
+        server.state["no_search"] = False
 
         # Expired locally -> renewed by logging in again before the call.
         logins = server.state["sa_logins"]
