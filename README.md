@@ -8,7 +8,7 @@ Bytebase through plain Bash commands, no MCP registration.
 agent ──Bash──▶ bbcli api SQLService/Query ──Connect JSON + Bearer──▶ bytebase.v1 API
                        │
         login / auto-refresh / retry (browser logins go through /mcp)
-        bbcli search / bbcli skill — offline, embedded catalog & guides
+        bbcli search — offline, embedded API catalog
 ```
 
 ## How it works
@@ -32,11 +32,10 @@ set, an admin can turn it off or make it read-only (Integration > MCP > Access
 policy), and Bytebase keeps some methods closed to it. bbcli is still not
 registered as an MCP server with any agent.
 
-`bbcli search` and `bbcli skill` are fully offline: the OpenAPI catalog and
-the task guides are vendored under `vendor/bytebase/` (copied from
-`backend/api/mcp/` in the Bytebase repo — the same sources the MCP
-`search_api` / `get_skill` tools serve) and embedded into the binary at build
-time. So the build needs nothing but this repository. `bbcli --version` and
+`bbcli search` is fully offline: the OpenAPI catalog is vendored under
+`vendor/bytebase/` (copied from `backend/api/mcp/` in the Bytebase repo — the
+same source the MCP `search_api` tool serves) and embedded into the binary at
+build time. So the build needs nothing but this repository. `bbcli --version` and
 `bbcli search` print the Bytebase commit the catalog came from; re-sync it
 with `scripts/sync_vendor.sh /path/to/bytebase`.
 
@@ -147,14 +146,8 @@ Five steps from an empty machine to a first query:
    not cover goes through `bbcli api`:
 
    ```bash
-   bbcli skill query                            # the full flow, offline
-   bbcli api WorkspaceService/GetWorkspace --args '{"name": "workspaces/-"}'
-   bbcli api DatabaseService/ListDatabases --args '{"parent": "workspaces/<id>"}'
+   bbcli api DatabaseService/SearchDatabases --args '{"pageSize": 100}'
    ```
-
-   `workspaces/-` resolves to your own workspace on `GetWorkspace` only.
-   `ListDatabases` wants the concrete id and answers `workspace mismatch`
-   for the wildcard — which is why `query` and `schema` look it up first.
 
 ## Usage
 
@@ -178,20 +171,20 @@ bbcli api SQLService/Query --args '{
 bbcli api SheetService/CreateSheet --args-file - <<'JSON'   # large payloads via stdin
 {"parent": "projects/p1", "sheet": {"title": "t", "content": "..."}}
 JSON
-
-bbcli skill query                              # bundled task guide
 ```
 
 ## Commands
 
+`bbcli <command> --help` has examples, output fields and next steps for each; `-h`
+lists only the flags.
+
 | Command | Description |
 |---|---|
-| `query <database> <statement> [--file F] [--instance I] [--project P] [--limit N]` | Run one read-only statement: resolves the database by name, picks the READ_ONLY data source, and flattens the rows into plain JSON with an exact `truncated` flag |
+| `query <database> <statement> [--file F] [--instance I] [--project P] [--limit N]` | Run one read-only statement (send writes through `change propose`; for a browser login the server refuses them here): resolves the database by name, picks the READ_ONLY data source, and flattens the rows into plain JSON with an exact `truncated` flag and the masked columns named |
 | `schema <database> [--instance I] [--project P] [--schema S] [--table T] [--include summary\|columns\|details]` | Schema of a database: a compact per-table overview, or one table with its columns, indexes and foreign keys (`--table` implies `--include details`) |
 | `change propose <database> (--sql TEXT \| --file F) --title T [--reason R]` | Sheet → plan → plan checks in one command, stopping at the plan (no issue, no rollout; open those with `api`). Reports the check verdict and `nextAction` |
 | `api <Service/Method> [--args JSON \| --args-file F]` | Direct Connect call, prints the JSON response; non-2xx exits 1 with the server's message |
 | `search [--service S \| --operation-id O \| --schema T]` | Offline API catalog (embedded OpenAPI spec) |
-| `skill [name]` | Offline task guides (query, database-change, grant-permission) |
 | `install-skill [--dest F] [--force]` | Write the bundled agent skill (`SKILL.md`) to the agent's skills directory; default `~/.claude/skills/bytebase/SKILL.md` |
 | `config view` | Show the effective server (and its source) plus all logged-in servers |
 | `config use <name-or-url>` | Switch the active context (must already be logged in) |
@@ -327,7 +320,7 @@ message, any `details`, and the action that resolves that code:
 
 ```
 HTTP 403 Forbidden from /bytebase.v1.SQLService/Query [permission_denied]: ...
-  the account lacks the required role: see `bbcli skill grant-permission`
+  the account lacks the required role: ask the user to have it granted
 ```
 
 The code is what decides the next step — `unauthenticated` means re-login,
@@ -365,9 +358,6 @@ resources are yours to reuse or clean up.
   live server's surface. `bbcli --version` names the commit; an
   `unimplemented` error means the server and the snapshot disagree. Re-sync
   with `scripts/sync_vendor.sh` and rebuild.
-- Task guides are written in MCP tool syntax; `bbcli skill <name>` prints the
-  MCP→bbcli translation above every guide rather than rewriting them, so they
-  stay diffable against the upstream sources.
 
 ## Testing
 

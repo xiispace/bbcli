@@ -9,6 +9,7 @@
 mod agent_skill;
 mod change;
 mod client;
+mod help;
 mod mcp;
 mod oauth;
 mod query;
@@ -25,43 +26,8 @@ use serde_json::Value;
 use crate::client::ApiClient;
 use crate::oauth::OAuth2Client;
 
-/// Printed above every guide: the embedded guides were written for the MCP
-/// tool syntax, so agents need the translation to bbcli commands.
-const SKILL_SYNTAX_NOTE: &str = "\
-Note: this guide uses MCP tool syntax. Equivalent bbcli commands:
-  search_api(service=\"S\")                  -> bbcli search --service S
-  search_api(operationId=\"S/M\")            -> bbcli search --operation-id S/M
-  search_api(schema=\"T\")                   -> bbcli search --schema T
-  call_api(operationId=\"S/M\", body={...})  -> bbcli api S/M --args '<same fields, as JSON>'
-  query_database(database=, statement=, ...)
-                                            -> bbcli query <database> '<statement>' \\
-                                               [--instance I] [--project P] [--limit N]
-  get_schema(database=, schema=, table=, include=)
-                                            -> bbcli schema <database> [--schema S] [--table T] \\
-                                               [--include summary|columns|details]
-  propose_database_change(database=, sql=, title=, ...)
-                                            -> bbcli change propose <database> --sql '...' \\
-                                               --title '...' [--reason '...']
-                                               (stops at the plan: no issue, no rollout;
-                                               create those with `bbcli api`)
----- guide follows ----";
-
-/// Task guides embedded from `backend/api/mcp/skills/` (same content the MCP
-/// get_skill tool serves).
-const SKILLS: &[(&str, &str)] = &[
-    ("query", include_str!("../vendor/bytebase/skills/query.md")),
-    (
-        "database-change",
-        include_str!("../vendor/bytebase/skills/database-change.md"),
-    ),
-    (
-        "grant-permission",
-        include_str!("../vendor/bytebase/skills/grant-permission.md"),
-    ),
-];
-
-/// Binary version plus the Bytebase commit the embedded catalog and guides
-/// were vendored from — the catalog only describes that API surface, so an
+/// Binary version plus the Bytebase commit the embedded catalog
+/// was vendored from — the catalog only describes that API surface, so an
 /// agent hitting an unknown method can tell whether the server is newer.
 const VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -75,7 +41,7 @@ const VERSION: &str = concat!(
     name = "bbcli",
     version = VERSION,
     about = "CLI for a Bytebase server with OAuth2 auto-refresh",
-    after_help = "Log in once with `bbcli login --context <url>`, then:\n  bbcli query employee 'SELECT 1'\n  bbcli schema employee\n  bbcli search --service SQLService\n  bbcli api SQLService/Query --args '{\"name\": \"instances/e1/databases/db\", \"statement\": \"SELECT 1\"}'"
+    after_help = "Log in once with `bbcli login --context <url>`, then:\n  bbcli query employee 'SELECT 1'\n  bbcli schema employee\n  bbcli search --service SQLService\n  bbcli api SQLService/Query --args '{\"name\": \"instances/e1/databases/db\", \"statement\": \"SELECT 1\"}'\n\nEach command's --help has examples, output fields and next steps; -h lists only the flags."
 )]
 struct Cli {
     /// Context name or server base URL; the BBCLI_SERVER env sets the same
@@ -104,6 +70,7 @@ struct Cli {
 enum Command {
     /// Run one read-only SQL statement, resolving the database by name
     /// (mirrors the MCP query_database tool)
+    #[command(after_long_help = help::QUERY)]
     Query {
         /// Database: a name, a substring of one, or the full
         /// instances/{instance}/databases/{database}
@@ -126,6 +93,7 @@ enum Command {
     },
     /// Inspect a database's schema: tables, columns, indexes, foreign keys
     /// (mirrors the MCP get_schema tool)
+    #[command(after_long_help = help::SCHEMA)]
     Schema {
         /// Database: a name, a substring of one, or the full
         /// instances/{instance}/databases/{database}
@@ -153,6 +121,7 @@ enum Command {
         action: ChangeAction,
     },
     /// Call a Bytebase API method, e.g. SQLService/Query
+    #[command(after_long_help = help::API)]
     Api {
         /// Method as Service/Method (or bytebase.v1.Service/Method)
         method: String,
@@ -165,6 +134,7 @@ enum Command {
         args_file: Option<String>,
     },
     /// Search the embedded API catalog (offline; no server needed)
+    #[command(after_long_help = help::SEARCH)]
     Search {
         /// Browse all methods of one service, e.g. SQLService
         #[arg(long)]
@@ -175,11 +145,6 @@ enum Command {
         /// Show the definition of a message type, e.g. QueryRequest
         #[arg(long)]
         schema: Option<String>,
-    },
-    /// Show a bundled task guide (offline)
-    Skill {
-        /// Guide name: query | database-change | grant-permission
-        name: Option<String>,
     },
     /// Install the agent skill (the SKILL.md that teaches an agent these
     /// commands) into the agent's skills directory
@@ -222,6 +187,7 @@ enum ChangeAction {
     /// Create sheet -> plan -> plan checks for one database and stop at the
     /// plan (the first half of the MCP propose_database_change tool). No issue
     /// or rollout is created
+    #[command(after_long_help = help::CHANGE_PROPOSE)]
     #[command(group(clap::ArgGroup::new("sql_source").required(true).args(["sql", "file"])))]
     Propose {
         /// Database: a name, a substring of one, or the full
@@ -394,20 +360,6 @@ async fn main() -> Result<()> {
             operation_id,
             schema,
         } => search::run(operation_id, schema, service)?,
-        Command::Skill { name } => match name {
-            Some(name) => {
-                let Some((_, content)) = SKILLS.iter().find(|(n, _)| *n == name) else {
-                    bail!("no skill {name:?}; available: {}", skill_names().join(", "));
-                };
-                println!("{SKILL_SYNTAX_NOTE}\n\n{content}");
-            }
-            None => {
-                println!("Guides (view with: bbcli skill <name>)\n");
-                for (name, content) in SKILLS {
-                    println!("  {name} — {}", skill_description(content));
-                }
-            }
-        },
         Command::InstallSkill { dest, force } => {
             match agent_skill::install(dest, force)? {
                 agent_skill::Installed::Written(path) => {
@@ -623,20 +575,6 @@ fn read_args(args: &str, args_file: &Option<String>) -> Result<Value> {
         bail!("request fields must be a JSON object, got: {raw}");
     }
     Ok(value)
-}
-
-fn skill_names() -> Vec<&'static str> {
-    SKILLS.iter().map(|(n, _)| *n).collect()
-}
-
-/// First line of the frontmatter description.
-fn skill_description(content: &str) -> String {
-    content
-        .lines()
-        .find_map(|l| l.strip_prefix("description: "))
-        .unwrap_or_default()
-        .trim()
-        .to_string()
 }
 
 async fn login(server: &str, alias: Option<&str>, insecure: bool, no_browser: bool) -> Result<()> {

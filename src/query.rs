@@ -90,6 +90,7 @@ fn build_output(
                 "columnTypes": [],
                 "rows": [],
                 "rowCount": 0,
+                "maskedColumns": [],
                 "truncated": false,
                 "latencyMs": 0,
             }),
@@ -102,7 +103,7 @@ fn build_output(
     // empty row set as "no matching rows".
     if let Some(err) = result.get("error").and_then(Value::as_str) {
         if !err.is_empty() {
-            return Err(tool_error("QUERY_ERROR", err));
+            return Err(tool_error("QUERY_ERROR", refusal(err, result)));
         }
     }
 
@@ -134,11 +135,65 @@ fn build_output(
             "columnTypes": string_list(result.get("columnTypeNames")),
             "rowCount": rows.len(),
             "rows": rows,
+            "maskedColumns": masked_columns(result),
             "truncated": truncated,
             "latencyMs": parse_latency_ms(result.get("latency").and_then(Value::as_str)),
         }),
         notes,
     ))
+}
+
+/// The error text, plus what the server says was missing. Without it an agent
+/// sees "permission denied" and rewrites SQL that was never the problem.
+fn refusal(err: &str, result: &Value) -> String {
+    let mut out = err.to_string();
+    if let Some(denied) = result.get("permissionDenied") {
+        for (label, key) in [
+            ("missing permissions", "requiredPermissions"),
+            ("on", "resources"),
+        ] {
+            let values = string_list(denied.get(key));
+            if !values.is_empty() {
+                out.push_str(&format!("\n  {label}: {}", values.join(", ")));
+            }
+        }
+        out.push_str("\n  tell the user what is missing; changing the SQL will not help");
+    }
+    if let Some(command) = result.get("commandError") {
+        let kind = command.get("commandType").and_then(Value::as_str);
+        out.push_str(&format!(
+            "\n  {} statements are not allowed here: use `bbcli change propose`",
+            kind.unwrap_or("such")
+        ));
+    }
+    out
+}
+
+/// The columns masking replaced, and why. A masked value looks like data, so
+/// an agent has to be told. The server aligns `masked` with the columns by
+/// index, sends an empty object for an unmasked one, and may stop early.
+fn masked_columns(result: &Value) -> Vec<Value> {
+    let reasons = result.get("masked").and_then(Value::as_array);
+    string_list(result.get("columnNames"))
+        .into_iter()
+        .zip(reasons.into_iter().flatten())
+        .enumerate()
+        .filter(|(_, (_, reason))| reason.as_object().is_some_and(|r| !r.is_empty()))
+        .map(|(index, (column, reason))| {
+            // The index tells apart columns that share a name.
+            let mut out = json!({"column": column, "index": index});
+            for (to, from) in [
+                ("semanticType", "semanticTypeTitle"),
+                ("algorithm", "algorithm"),
+                ("context", "context"),
+            ] {
+                if let Some(text) = reason.get(from).filter(|t| t.as_str() != Some("")) {
+                    out[to] = text.clone();
+                }
+            }
+            out
+        })
+        .collect()
 }
 
 fn string_list(value: Option<&Value>) -> Vec<&str> {
@@ -332,6 +387,41 @@ mod tests {
     /// Extra result sets are announced, not dropped and not merged: merging
     /// would change the output shape for every caller.
     #[test]
+    fn masked_columns_are_named_so_placeholders_are_not_read_as_data() {
+        // The list is shorter than the columns: the rest are unmasked.
+        let resp = json!({"results": [{
+            "columnNames": ["id", "phone", "phone", "note"],
+            "rows": [],
+            "masked": [{}, {"semanticTypeTitle": "Phone", "algorithm": "Full mask"}, {"context": "rule"}],
+        }]});
+        let (out, _) = build_output("db", "ro", &resp, 100).unwrap();
+        assert_eq!(
+            out["maskedColumns"],
+            json!([
+                {"column": "phone", "index": 1, "semanticType": "Phone", "algorithm": "Full mask"},
+                {"column": "phone", "index": 2, "context": "rule"},
+            ])
+        );
+    }
+
+    #[test]
+    fn a_refused_statement_says_what_was_missing_not_just_that_it_failed() {
+        let error = |result: Value| {
+            build_output("db", "ro", &json!({"results": [result]}), 100)
+                .unwrap_err()
+                .to_string()
+        };
+        let denied = error(json!({"error": "permission denied", "permissionDenied": {
+            "requiredPermissions": ["bb.sql.select"],
+            "resources": ["instances/a/databases/b"]}}));
+        assert!(denied.contains("bb.sql.select"), "{denied}");
+        assert!(denied.contains("instances/a/databases/b"), "{denied}");
+        let write = error(json!({"error": "not allowed", "commandError": {"commandType": "DML"}}));
+        assert!(write.contains("DML"), "{write}");
+        assert!(write.contains("bbcli change propose"), "{write}");
+    }
+
+    #[test]
     fn extra_result_sets_are_announced_and_only_the_first_is_shown() {
         let resp = json!({"results": [
             {"columnNames": ["a"], "rows": [{"values": [{"int64Value": "1"}]}]},
@@ -352,6 +442,7 @@ mod tests {
         assert!(notes.is_empty());
         assert_eq!(out["rows"], json!([]));
         assert_eq!(out["columns"], json!([]));
+        assert_eq!(out["maskedColumns"], json!([]));
         assert_eq!(out["columnTypes"], json!([]));
         assert_eq!(out["rowCount"], json!(0));
         assert_eq!(out["truncated"], json!(false));

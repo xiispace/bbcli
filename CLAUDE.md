@@ -4,8 +4,7 @@ A CLI for a Bytebase server, built to be driven by coding agents (Claude Code
 and friends) through plain Bash. `bbcli api` speaks the [Connect JSON
 protocol](https://connectrpc.com/docs/protocol) straight to Bytebase's v1 API,
 or relays the call through the server's `/mcp` endpoint for a browser login;
-`bbcli search` and `bbcli skill` serve a vendored API catalog and task guides
-offline. The agent learns the surface from `skills/bytebase/SKILL.md`, which
+`bbcli search` serves a vendored API catalog offline. The agent learns the surface from `skills/bytebase/SKILL.md`, which
 `bbcli install-skill` writes into the agent's skills directory.
 
 Layout: `src/main.rs` (clap dispatch) → `src/client.rs` (Connect calls, token
@@ -39,14 +38,30 @@ These are settled trade-offs, not gaps waiting to be filled.
   turn. A skill loads lazily instead, and the agent shells out.
 
 - **The catalog is vendored, not fetched.** `vendor/bytebase/` holds a
-  verbatim copy of `backend/api/mcp/` (the OpenAPI catalog and the same task
-  guides the MCP `search_api` / `get_skill` tools serve), embedded with
-  `include_str!` at build time. The build therefore needs nothing but this
+  verbatim copy of the OpenAPI catalog in `backend/api/mcp/` (what the MCP
+  `search_api` tool serves), embedded with `include_str!` at build time. The build therefore needs nothing but this
   repository, and API discovery costs no round trip. **Never hand-edit
   anything under `vendor/`** — it must stay diffable against upstream. Re-sync
-  with `scripts/sync_vendor.sh /path/to/bytebase`, which also stamps the
+  with `scripts/sync_vendor.sh /path/to/bytebase` from a release tag, which
+  also stamps the
   source commit into `vendor/bytebase/COMMIT` (compiled into
   `bbcli --version`) and `SOURCE.md`.
+
+- **Guidance sits where the agent meets it, in three layers.** Output and
+  errors say what to do now (`nextAction`, hints). `<command> --help`
+  (`src/help.rs`, via `after_long_help`) covers one command in full, at no
+  context cost until it is read. `SKILL.md` keeps what spans commands: which
+  to use, whole flows, and the safety rules, which must stay there because an
+  agent may skip `--help`. Apart from those rules, don't repeat one layer in
+  another.
+
+- **Task guidance is ours.** bbcli used to vendor
+  upstream's task guides behind a `bbcli skill` command. Upstream deleted them
+  in October 2026 (bytebase#21552) because they had gone stale and taught wrong
+  steps; it now relies on MCP server instructions and tool descriptions, which
+  name tools bbcli does not have. Don't vendor those. A test checks that every
+  method named in `SKILL.md` and `help.rs` is in the catalog; check request
+  fields against `bbcli search` yourself.
 
 - **Credentials live in a locked file, not an OS keychain.** The problem worth
   solving here is not local secrecy — it is that Bytebase's refresh tokens are
@@ -84,12 +99,12 @@ These are settled trade-offs, not gaps waiting to be filled.
   A single-call wrapper fails all three — `list-databases`, `get-issue` and
   their kin are `bbcli api`. Two hard rules for the ones that qualify: their
   parameter names mirror the upstream MCP tool they stand in for
-  (`query_database`, `get_schema`, `propose_database_change`), so the vendored
-  guides read without translation; and every underlying call prints the same
+  (`query_database`, `get_schema`, `propose_database_change`), so upstream's
+  docs carry over; and every underlying call prints the same
   `Method -> server (source: ...)` line `api` does, so the escape hatch stays
   learnable and an agent can always fall back to it. Where upstream's MCP
-  server found `call_api` sufficient, so does bbcli — `grant-permission` stays
-  a guide. The burden of proof is on the new subcommand. There is also no
+  server found `call_api` sufficient, so does bbcli — granting a
+  role stays a section of `SKILL.md`. The burden of proof is on the new subcommand. There is also no
   second argument syntax (`--arg k=v`): request bodies nest
   (`plan.specs[].changeDatabaseConfig.targets`), and `--args` /
   `--args-file -` already take JSON.
@@ -244,10 +259,10 @@ These are settled trade-offs, not gaps waiting to be filled.
   `description:` is what the model matches on when deciding to load the
   skill. A test asserts both; if you change the skill, keep them intact.
 
-- **`bbcli skill` and `bbcli install-skill` are different things.** The first
-  prints a vendored *task guide* (`query`, `database-change`,
-  `grant-permission`) for the agent to read mid-task. The second installs the
-  *agent skill* that teaches the agent bbcli exists. Don't merge them.
+- **`query` does not write for a browser login, and that is fine.** Upstream's
+  `call_api` refuses a statement that may write; only its `query_database` tool
+  confirms and runs one. Don't switch to that tool to get around it: writes go
+  through `change propose`, where they are reviewed.
 
 - **No dev-dependencies.** Tests build scratch paths from
   `std::env::temp_dir()` + `process::id()` + `line!()` and clean up with a
@@ -351,5 +366,5 @@ green on `windows-latest`.
   No `Co-Authored-By` trailer and no "Generated with Claude Code" footer, in
   commits or PR descriptions.
 - **Docs that must move together**: a new or changed command touches
-  `src/main.rs`, the README `Commands` table, and `skills/bytebase/SKILL.md`.
+  `src/main.rs`, its text in `src/help.rs`, the README `Commands` table, and `skills/bytebase/SKILL.md`.
   A stale skill is worse than a missing one — the agent follows it either way.

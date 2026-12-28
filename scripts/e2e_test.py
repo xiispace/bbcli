@@ -407,6 +407,7 @@ class Handler(BaseHTTPRequestHandler):
                 # request is what decides `truncated`.
                 "rows": query_rows(msg["limit"]),
                 "latency": "0.012s",
+                "masked": [{}, {"algorithm": "Full mask"}],
             }]})
         elif path == "/bytebase.v1.DatabaseService/GetDatabaseMetadata":
             if not self.require_auth():
@@ -557,17 +558,15 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         TOKEN_FILE = os.path.join(tmp, "tokens.json")
 
-        # --- 0) offline search & skills (no server involved) ---
-        step("offline search & skills")
+        # --- 0) offline search (no server involved) ---
+        step("offline search")
         out = run_cli("search").stdout
         assert "SQLService" in out, out
         out = run_cli("search", "--service", "SQLService").stdout
         assert "Query" in out, out
         out = run_cli("search", "--operation-id", "SQLService/Query").stdout
         assert "statement" in out and "camelCase" in out, out
-        out = run_cli("skill", "query").stdout
-        assert "## " in out, out[:200]
-        print("   ok: catalog (list/browse/detail) and skill guide")
+        print("   ok: catalog (list/browse/detail)")
 
         # --- 1) login ---
         step("login")
@@ -641,6 +640,9 @@ def main():
         assert result["rows"] == [[1, "a", "2026-01-01T00:00:00Z"]] * 2, result
         assert result["rowCount"] == 2 and result["truncated"] is True, result
         assert result["latencyMs"] == 12, result
+        assert result["maskedColumns"] == [
+            {"column": "name", "index": 1, "algorithm": "Full mask"}
+        ], result
         # Every underlying call is attributable, exactly like `api`.
         assert f"DatabaseService/SearchDatabases -> {base}" in out.stderr, out.stderr
         assert f"SQLService/Query -> {base}" in out.stderr, out.stderr

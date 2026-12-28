@@ -1,7 +1,7 @@
 The files in this directory are copied verbatim from the Bytebase repository
 (https://github.com/bytebase/bytebase) and are redistributed under its MIT
 Expat license. They are data, not code: an OpenAPI catalog generated from
-proto, and three task guides.
+proto.
 
 Copyright (c) 2022-present Bytebase.
 

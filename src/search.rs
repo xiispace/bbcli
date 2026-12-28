@@ -389,4 +389,30 @@ mod tests {
         assert!(props.keys().any(|k| k.as_str() == Some("name")));
         assert!(props.keys().any(|k| k.as_str() == Some("statement")));
     }
+
+    /// Upstream deleted its task guides because they had drifted from the API.
+    /// Ours name methods too, so a catalog sync that drops one must fail here.
+    #[test]
+    fn every_method_our_guidance_names_is_in_the_catalog() {
+        use crate::{agent_skill::SKILL_MD, help};
+        let doc: Yaml = serde_yaml::from_str(OPENAPI_YAML).unwrap();
+        let paths = doc.get("paths").and_then(Yaml::as_mapping).unwrap();
+        let mut checked = 0;
+        for text in [
+            SKILL_MD,
+            help::QUERY,
+            help::SCHEMA,
+            help::CHANGE_PROPOSE,
+            help::API,
+            help::SEARCH,
+        ] {
+            let words = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '/');
+            for method in words.filter(|w| w.contains("Service/") && !w.starts_with("Service/")) {
+                let path = Yaml::from(format!("/bytebase.v1.{method}"));
+                assert!(paths.contains_key(&path), "{method} is not in the catalog");
+                checked += 1;
+            }
+        }
+        assert!(checked > 10, "found only {checked} methods to check");
+    }
 }

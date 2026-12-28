@@ -498,10 +498,44 @@ fn connect_error(
     if let Some(details) = v.get("details").filter(|d| !d.is_null()) {
         out.push_str(&format!("\n  details: {details}"));
     }
-    if let Some(hint) = hint(code) {
+    // The specific reason wins: the code alone points at roles or fields,
+    // neither of which is the way forward for a write.
+    let hint = if needs_confirmation(&v) {
+        Some(
+            "this statement may write, and a browser login cannot run one from here: \
+             use `bbcli change propose`",
+        )
+    } else {
+        hint(code)
+    };
+    if let Some(hint) = hint {
         out.push_str(&format!("\n  {hint}"));
     }
     out
+}
+
+/// Whether `/mcp` refused a statement because only a user's confirmation in
+/// an MCP client would let it run. The reason is an `ErrorInfo` in the
+/// details, whose `value` is base64 protobuf; its strings are stored verbatim,
+/// so finding them needs no protobuf decoder.
+fn needs_confirmation(error: &Value) -> bool {
+    use base64::Engine;
+    let details = error.get("details").and_then(Value::as_array);
+    details.into_iter().flatten().any(|detail| {
+        detail.get("type").and_then(Value::as_str) == Some("google.rpc.ErrorInfo")
+            && detail
+                .get("value")
+                .and_then(Value::as_str)
+                .and_then(|v| {
+                    base64::engine::general_purpose::STANDARD_NO_PAD
+                        .decode(v.trim_end_matches('='))
+                        .ok()
+                })
+                .is_some_and(|bytes| {
+                    let reason = b"CONFIRMATION_REQUIRED";
+                    bytes.windows(reason.len()).any(|w| w == reason)
+                })
+    })
 }
 
 /// Maps a Connect code to the one action that resolves it, so a caller does
@@ -510,7 +544,7 @@ fn recovery_hint(code: Option<&str>) -> Option<&'static str> {
     Some(match code? {
         "unauthenticated" => "credentials are not usable: run `bbcli login` again",
         "permission_denied" => {
-            "the account lacks the required role: see `bbcli skill grant-permission`"
+            "the account lacks the required role: ask the user to have it granted"
         }
         "not_found" => "the resource name does not exist — check its format with `bbcli search`",
         "invalid_argument" => {
@@ -532,8 +566,7 @@ fn mcp_hint(code: Option<&str>) -> Option<&'static str> {
     match code {
         Some("permission_denied") => Some(
             "if the message names MCP, the workspace does not allow this method for browser \
-             logins: ask the user. Otherwise the account lacks the required role: see \
-             `bbcli skill grant-permission`",
+             logins; otherwise the account lacks the required role. Either way, ask the user",
         ),
         _ => recovery_hint(code),
     }
@@ -612,6 +645,31 @@ mod tests {
         );
         assert!(msg.contains("--service-account"), "{msg}");
         assert!(!msg.contains("run `bbcli login` again"), "{msg}");
+    }
+
+    #[test]
+    fn a_write_refused_for_confirmation_points_at_change_propose() {
+        use base64::Engine;
+        let body = |reason: &str| {
+            let mut info = vec![0x0a, reason.len() as u8];
+            info.extend(reason.as_bytes());
+            info.extend(b"\x12\x0cbytebase.com");
+            let value = base64::engine::general_purpose::STANDARD_NO_PAD.encode(info);
+            serde_json::json!({
+                "code": "permission_denied", "message": "m",
+                "details": [{"type": "google.rpc.ErrorInfo", "value": value}],
+            })
+            .to_string()
+        };
+        let render = |reason: &str| {
+            let status = reqwest::StatusCode::FORBIDDEN;
+            connect_error(status, "/p", &body(reason), mcp_hint)
+        };
+        let write = render("CONFIRMATION_REQUIRED");
+        assert!(write.contains("bbcli change propose"), "{write}");
+        assert!(!write.contains("lacks the required role"), "{write}");
+        let other = render("SOMETHING_ELSE");
+        assert!(other.contains("lacks the required role"), "{other}");
     }
 
     /// The database lookup falls back only when the method is missing. Taking
