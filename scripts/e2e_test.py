@@ -59,6 +59,8 @@ def make_mock():
         "mcp_sessions": [], "mcp_posts": 0,
         # True plays a server older than SearchDatabases.
         "no_search": False,
+        # What CreateIssue received; `no_issue` makes it refuse.
+        "issue_args": None, "no_issue": False,
     }
     return httpd
 
@@ -448,9 +450,22 @@ class Handler(BaseHTTPRequestHandler):
             if not self.require_auth():
                 return
             assert json.loads(body)["name"] == "projects/hr/plans/1/planCheckRun", body
+            # SQL naming "missing" fails its check, "slow" never finishes one.
+            if "slow" in state["sheet_content"]:
+                self._json(200, {"status": "RUNNING"})
+                return
+            verdict = "ERROR" if "missing" in state["sheet_content"] else "WARNING"
             self._json(200, {"status": "DONE",
                              "results": [{"status": "SUCCESS", "title": "ok"},
-                                         {"status": "WARNING", "title": "no index"}]})
+                                         {"status": verdict, "title": "no index"}]})
+        elif path == "/bytebase.v1.IssueService/CreateIssue":
+            if not self.require_auth():
+                return
+            if state["no_issue"]:
+                self._json(403, {"code": "permission_denied", "message": "bb.issues.create"})
+                return
+            state["issue_args"] = json.loads(body)
+            self._json(200, {"name": "projects/hr/issues/1"})
         else:
             # A router's 404, not a Connect error: it carries no code.
             self._json(404, {"message": "Not Found"})
@@ -726,7 +741,7 @@ def main():
         assert "columnCount" not in result["schemas"][0]["tables"][0], result
         print("   ok: summary vs details, primary keys, TABLE_NOT_FOUND, schema drop")
 
-        step("change propose (chain, stops at the plan)")
+        step("change propose (chain, stops at the issue)")
         sql = "ALTER TABLE t ADD c int"
         out = run_cli(
             "change", "propose", "employee", "--sql", sql, "--title", "add c",
@@ -736,22 +751,59 @@ def main():
         assert result["sheet"] == "projects/hr/sheets/1", result
         assert result["plan"] == "projects/hr/plans/1", result
         assert server.state["sheet_content"] == sql, server.state["sheet_content"]
-        # With no issue to carry it, --reason lands on the plan.
+        # --reason lands on the plan, and on the issue the approver reads.
         assert server.state["plan_description"] == "TICKET-1", server.state
         # Successful checks are dropped; the warning is what an agent acts on.
         assert result["planChecks"]["summary"] == {"error": 0, "warning": 1}, result
         assert result["planChecks"]["results"] == [
             {"type": "WARNING", "message": "no index"}
         ], result
-        # Warnings do not block: the plan is fit to go on to an issue, which
-        # is the agent's (or a human's) next call, not this command's.
-        assert result["nextAction"] == "CREATE_ISSUE", result
-        assert result["links"] == {"plan": f"{base}/projects/hr/plans/1"}, result
-        for key in ("issue", "rollout", "approvalStatus", "rolloutCreated"):
-            assert key not in result, (key, result)
-        # The chain stops at the plan: nothing past it is ever called.
-        assert "IssueService/" not in out.stderr, out.stderr
+        # Warnings do not block, and the issue is what a person approves.
+        assert result["nextAction"] == "HAND_OFF_ISSUE", result
+        assert result["issue"] == "projects/hr/issues/1", result
+        assert result["links"] == {
+            "plan": f"{base}/projects/hr/plans/1", "issue": f"{base}/projects/hr/issues/1",
+        }, result
+        issue_args = {"parent": "projects/hr", "issue": {
+            "title": "add c", "type": "DATABASE_CHANGE", "plan": "projects/hr/plans/1",
+            "description": "TICKET-1",
+        }}
+        assert server.state["issue_args"] == issue_args, server.state
+        # The chain stops at the issue: approving and running are a person's.
+        assert "ApproveIssue" not in out.stderr, out.stderr
         assert "RolloutService/" not in out.stderr, out.stderr
+
+        # SQL a check rejects never reaches an approver.
+        server.state["issue_args"] = None
+        out = run_cli("change", "propose", "employee", "--sql", "DROP TABLE missing",
+                      "--title", "drop")
+        result = json.loads(out.stdout)
+        assert result["nextAction"] == "FIX_SQL_AND_RETRY", result
+        assert "issue" not in result and "issue" not in result["links"], result
+
+        # Checks that outlast the wait open nothing, but hand over the exact
+        # call that finishes the job.
+        out = run_cli("change", "propose", "employee", "--sql", "UPDATE slow SET a = 1",
+                      "--title", "add c", "--reason", "TICKET-1")
+        result = json.loads(out.stdout)
+        assert result["nextAction"] == "WAIT_PLAN_CHECK" and "issue" not in result, result
+        assert server.state["issue_args"] is None, server.state
+        run_cli("api", "IssueService/CreateIssue", "--args", json.dumps(result["createIssueArgs"]))
+        assert server.state["issue_args"] == issue_args, server.state
+
+        # A refused issue names the sheet and plan that are left behind.
+        server.state["no_issue"] = True
+        out = run_cli("change", "propose", "employee", "--sql", sql, "--title", "add c",
+                      expect_fail=True)
+        server.state["no_issue"] = False
+        assert out.returncode == 1 and out.stdout == "", out
+        assert "[ISSUE_CREATE_FAILED]" in out.stderr, out.stderr
+        assert "sheet=projects/hr/sheets/1, plan=projects/hr/plans/1" in out.stderr, out.stderr
+
+        # A masked value is refused before a single call is made.
+        out = run_cli("change", "propose", "employee", "--sql",
+                      "UPDATE t SET phone = '******'", "--title", "x", expect_fail=True)
+        assert "[MASKED_VALUE_IN_SQL]" in out.stderr and "Service/" not in out.stderr, out.stderr
 
         # --rollout is gone rather than silently ignored: an agent following a
         # stale guide must hear that nothing was rolled out.
@@ -760,7 +812,7 @@ def main():
             expect_fail=True,
         )
         assert out.returncode != 0 and "--rollout" in out.stderr, out.stderr
-        print("   ok: sheet/plan/checks chain, --reason on the plan, no issue or rollout")
+        print("   ok: sheet/plan/checks/issue chain, no issue for bad SQL, no rollout, masked refused")
 
         # --- 2b) config family ---
         step("config (view / use / check / path)")

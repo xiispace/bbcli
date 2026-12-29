@@ -41,7 +41,7 @@ the default with `bbcli config use <url>`.
 |---|---|
 | See what is in a database | `bbcli schema <database>` |
 | Read data | `bbcli query <database> '<sql>'` |
-| Change schema or data | `bbcli change propose <database> --sql '<sql>' --title '<title>'` |
+| Submit a schema or data change for approval | `bbcli change propose <database> --sql '<sql>' --title '<title>'` |
 | Find an API method and its fields (offline) | `bbcli search` |
 | Do anything else: instances, users, issues, rollouts | `bbcli api <Service/Method> --args '<json>'` |
 
@@ -55,12 +55,14 @@ name; the commands resolve it. Narrow an ambiguous one with `--instance` or
 `--project`.
 
 A typical change: `schema` to see the table, `query` to check the data,
-`change propose`, then act on `nextAction` and give the user `links.plan`.
+`change propose`, then act on `nextAction`. When the issue is open, give the
+user `links.issue`: a person approves the change and runs it.
 
 ## Rules
 
 - **Writes go through `change propose`**, never `query`, so they get reviewed.
-  It stops at a plan. Open an issue only when the user wants the review now.
+  It opens an issue, which cannot be deleted, so confirm the database and the
+  SQL with the user first unless they gave you both.
 - **Never approve an issue or start a rollout on the user's behalf.** Hand
   the link to the user — do not call `ApproveIssue`, `CreateRollout` or
   `BatchRunTasks`.

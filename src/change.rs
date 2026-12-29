@@ -1,16 +1,15 @@
-//! `bbcli change propose` — sheet, plan and plan checks for a database
+//! `bbcli change propose` — sheet, plan, plan checks and issue for a database
 //! change, as one command.
 //!
-//! Follows the first half of upstream's `backend/api/mcp/tool_change.go`:
-//! CreateSheet → CreatePlan → RunPlanChecks → poll GetPlanCheckRun, and stops
-//! at the plan. This is the case a single-call wrapper cannot cover — each
-//! step consumes the resource name the previous one minted, and the check
-//! poll is what turns "the plan exists" into "the plan is fit to go further".
+//! Follows upstream's `backend/api/mcp/tool_change.go` as far as the issue:
+//! CreateSheet → CreatePlan → RunPlanChecks → poll GetPlanCheckRun →
+//! CreateIssue. Each step consumes the resource name the previous one minted.
 //!
-//! Upstream goes on to CreateIssue and, when asked, CreateRollout. bbcli does
-//! not: in practice the plan is where people pick the change up, and an issue
-//! created on every proposal is one nobody asked for. Opening one is a single
-//! `IssueService/CreateIssue` call on the plan, which is `bbcli api`'s job.
+//! bbcli is driven by agents and a person runs the change, so the issue is the
+//! point of the command: it is where that person approves. Two differences
+//! from upstream follow. The issue is opened only once the checks pass, so
+//! nobody is asked to approve SQL that is known to be broken. And there is no
+//! CreateRollout, not even on request: running the change is that person's.
 //!
 //! It does not clean up: a failure names every resource created so far and
 //! stops, because deleting a sheet someone may want to inspect is not a
@@ -28,10 +27,16 @@ use crate::client::ApiClient;
 use crate::resolve::{self, tool_error};
 
 /// What the agent should do next. None of them is "approve" or "roll out":
-/// past the plan, the change belongs to the review flow and its humans.
-const CREATE_ISSUE: &str = "CREATE_ISSUE";
+/// past the issue, the change belongs to the review flow and its humans.
+///
+/// Not upstream's `AWAIT_HUMAN_APPROVAL`: a project may require no approval,
+/// and the hand-off is right either way without waiting to find out.
+const HAND_OFF_ISSUE: &str = "HAND_OFF_ISSUE";
 const WAIT_PLAN_CHECK: &str = "WAIT_PLAN_CHECK";
 const FIX_SQL_AND_RETRY: &str = "FIX_SQL_AND_RETRY";
+
+/// What a fully masked column reads back as.
+const MASKED_PLACEHOLDER: &str = "******";
 
 const CHECK_DONE: &str = "DONE";
 const CHECK_RUNNING: &str = "RUNNING";
@@ -39,7 +44,7 @@ const CHECK_FAILED: &str = "FAILED";
 
 /// How long to wait for plan checks before reporting them as still running.
 /// A change is worth a few seconds of waiting — the check result decides
-/// whether the plan is worth taking further — but not an unbounded block.
+/// whether an issue is opened — but not an unbounded block.
 const POLL_BUDGET: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -106,10 +111,11 @@ pub async fn propose(
     project: Option<&str>,
     reason: Option<&str>,
 ) -> Result<Value> {
+    refuse_masked(sql)?;
     let resolved = resolve::resolve(client, database, instance, project).await?;
     // The project comes from the resolved database, not from --project: that
-    // flag only narrowed the resolution, and the sheet and plan both have to
-    // be parented to the project the database actually lives in.
+    // flag only narrowed the resolution, and the sheet, plan and issue all
+    // have to be parented to the project the database actually lives in.
     let project_name = resolved.project.clone();
 
     let sheet = create_named(
@@ -130,7 +136,8 @@ pub async fn propose(
             "changeDatabaseConfig": {"targets": [resolved.name], "sheet": sheet},
         }],
     });
-    if let Some(reason) = reason.filter(|r| !r.is_empty()) {
+    let reason = reason.filter(|r| !r.is_empty());
+    if let Some(reason) = reason {
         plan["description"] = json!(reason);
     }
     let plan = create_named(
@@ -144,7 +151,9 @@ pub async fn propose(
     let checks = run_plan_checks(client, &plan).await;
     let next_action = derive_next_action(&checks);
 
-    Ok(json!({
+    let issue_args = issue_args(&project_name, title, &plan, reason);
+
+    let mut out = json!({
         "database": resolved.name,
         "project": project_name,
         "sheet": sheet,
@@ -152,7 +161,51 @@ pub async fn propose(
         "planChecks": checks,
         "nextAction": next_action,
         "links": {"plan": format!("{}/{plan}", client.server())},
-    }))
+    });
+    match next_action {
+        HAND_OFF_ISSUE => {
+            let issue = create_named(client, "IssueService/CreateIssue", &issue_args)
+                .await
+                .map_err(|e| {
+                    let created = [("sheet", sheet.as_str()), ("plan", plan.as_str())];
+                    step_error("ISSUE_CREATE_FAILED", &e, &created)
+                })?;
+            out["links"]["issue"] = json!(format!("{}/{issue}", client.server()));
+            out["issue"] = json!(issue);
+        }
+        // Hand the rest of the chain over ready to send: proposing again
+        // would leave a second plan behind.
+        WAIT_PLAN_CHECK => out["createIssueArgs"] = issue_args,
+        _ => {}
+    }
+    Ok(out)
+}
+
+/// Refuses SQL that carries a masked value, before anything is created. The
+/// reviewer cannot tell it from an intended one, and running it would
+/// overwrite the real value with asterisks.
+fn refuse_masked(sql: &str) -> Result<()> {
+    if sql.contains(MASKED_PLACEHOLDER) {
+        return Err(tool_error(
+            "MASKED_VALUE_IN_SQL",
+            format!(
+                "the SQL contains {MASKED_PLACEHOLDER}, which is what a masked column reads \
+                 back as, not its value; nothing was created. Ask the user for the real value, \
+                 or to make this change in the Bytebase console"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The body of `IssueService/CreateIssue` for a plan. The reason goes here as
+/// well as on the plan because the issue is the page the approver reads.
+fn issue_args(project: &str, title: &str, plan: &str, reason: Option<&str>) -> Value {
+    let mut issue = json!({"title": title, "type": "DATABASE_CHANGE", "plan": plan});
+    if let Some(reason) = reason {
+        issue["description"] = json!(reason);
+    }
+    json!({"parent": project, "issue": issue})
 }
 
 /// Calls a create method and returns the new resource's name.
@@ -258,7 +311,7 @@ fn build_plan_check_info(run: &Value, check_run: &str) -> PlanCheckInfo {
 }
 
 /// What to do with the plan, from its checks. Only a clean or warning-only
-/// verdict sends the change on; checks still running are a wait, not a
+/// verdict opens an issue; checks still running are a wait, not a
 /// refusal, so the agent is not sent to rewrite SQL that may be fine.
 fn derive_next_action(checks: &PlanCheckInfo) -> &'static str {
     if checks.status == CHECK_RUNNING {
@@ -266,7 +319,7 @@ fn derive_next_action(checks: &PlanCheckInfo) -> &'static str {
     } else if checks.blocking() {
         FIX_SQL_AND_RETRY
     } else {
-        CREATE_ISSUE
+        HAND_OFF_ISSUE
     }
 }
 
@@ -300,9 +353,9 @@ mod tests {
     /// Warnings are advice, not a verdict: a plan with only warnings goes on
     /// to review like a clean one, or every index hint would stall a change.
     #[test]
-    fn clean_or_warning_only_checks_send_the_plan_on_to_an_issue() {
-        assert_eq!(derive_next_action(&done(0, 0)), CREATE_ISSUE);
-        assert_eq!(derive_next_action(&done(0, 3)), CREATE_ISSUE);
+    fn clean_or_warning_only_checks_open_an_issue_for_a_person() {
+        assert_eq!(derive_next_action(&done(0, 0)), HAND_OFF_ISSUE);
+        assert_eq!(derive_next_action(&done(0, 3)), HAND_OFF_ISSUE);
     }
 
     /// Checks still running are not a refusal, so the caller is told to wait
@@ -325,7 +378,7 @@ mod tests {
         );
     }
 
-    /// Past the plan the change belongs to humans, so no next action may send
+    /// Past the issue the change belongs to humans, so no next action may send
     /// the agent at an approve or a rollout call.
     #[test]
     fn no_next_action_approves_or_rolls_out() {
@@ -382,6 +435,25 @@ mod tests {
                    "planCheckRun": "p/planCheckRun"}),
             "an empty results list is omitted, not printed as []"
         );
+    }
+
+    /// Approving asterisks would destroy the data they stand for. An ordinary
+    /// statement, multiplication and comments included, is left alone.
+    #[test]
+    fn sql_carrying_a_masked_value_is_refused() {
+        let err = refuse_masked("UPDATE t SET phone = '******' WHERE id = 1").unwrap_err();
+        assert!(err.to_string().contains("nothing was created"), "{err}");
+        refuse_masked("/** note **/ UPDATE t SET a = b * 2").unwrap();
+    }
+
+    /// The approver reads the issue, not the plan, so the reason must be there.
+    #[test]
+    fn the_issue_carries_the_reason_to_the_approver() {
+        let args = issue_args("projects/hr", "add c", "projects/hr/plans/1", Some("T-1"));
+        assert_eq!(args["issue"]["description"], "T-1");
+        assert_eq!(args["issue"]["plan"], "projects/hr/plans/1");
+        let bare = issue_args("projects/hr", "add c", "projects/hr/plans/1", None);
+        assert!(bare["issue"].get("description").is_none(), "{bare}");
     }
 
     /// Nothing is cleaned up, so the error is the only record of what exists.

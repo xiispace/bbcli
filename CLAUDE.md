@@ -91,7 +91,7 @@ These are settled trade-offs, not gaps waiting to be filled.
   method, so a dedicated subcommand has to prove it is not the same call with
   renamed flags. Add one only when at least one of these holds:
   (a) it chains two or more API calls and threads state between them
-  (`change propose`: sheet → plan → plan checks);
+  (`change propose`: sheet → plan → plan checks → issue);
   (b) it reshapes a response the model cannot read economically (`query`
   flattens `RowValue` oneofs; `schema` summarises and truncates metadata);
   (c) it resolves a resource name the model would otherwise look up on every
@@ -176,7 +176,8 @@ These are settled trade-offs, not gaps waiting to be filled.
   `client::call` unchanged. Codes the friendly subcommands raise themselves
   are UPPER_SNAKE and named after upstream's (`[AMBIGUOUS_TARGET]`,
   `[DATABASE_NOT_FOUND]`, `[TABLE_NOT_FOUND]`, `[AMBIGUOUS_TABLE]`,
-  `[QUERY_ERROR]`, `[SHEET_CREATE_FAILED]`, `[PLAN_CREATE_FAILED]`).
+  `[QUERY_ERROR]`, `[SHEET_CREATE_FAILED]`, `[PLAN_CREATE_FAILED]`,
+  `[ISSUE_CREATE_FAILED]`), plus `[MASKED_VALUE_IN_SQL]`.
   The case tells the agent who refused: bbcli's own
   resolution, or the server. Both go to stderr with exit 1; stdout stays
   JSON-on-success only.
@@ -223,28 +224,35 @@ These are settled trade-offs, not gaps waiting to be filled.
   and would return zero tables. Primary-key columns come from the index with
   `primary: true`; `ColumnMetadata` has no such flag.
 
-- **`change propose` stops at the plan and leaves what it created.** The
-  sequence is CreateSheet → CreatePlan (`--reason` becomes the plan's
-  `description`) → RunPlanChecks (its failure is ignored: CreatePlan already
-  starts checks server-side) → poll `GetPlanCheckRun` for at most 10 s
-  (announced once, not per tick: ten identical attribution lines would bury
-  the trace). Upstream's tool goes on to CreateIssue and CreateRollout; bbcli
-  deliberately does not — in practice the plan is where the change gets
-  picked up, an issue on every proposal was noise, and opening one is a
-  single `IssueService/CreateIssue` call, which is `api`'s job. So there is no
-  `--rollout`, no approval wait, and no `issue`/`approvalStatus` in the
-  output. A failure at any step names every resource created so far
-  (`created so far: sheet=...`) and cleans up nothing — the agent or a human
-  decides. `nextAction` comes from the checks alone: `CREATE_ISSUE` (clean or
-  warnings only), `WAIT_PLAN_CHECK` (still running — read the check run, do
-  not re-propose), `FIX_SQL_AND_RETRY` (an error, or a run that failed
-  outright and so verified nothing); none names an approve or rollout call.
-  There is no change-type flag: the server detects MIGRATE vs SDL from the
-  sheet content, and upstream's `changeType` parameter is echoed but unused.
-  Some deployments create the rollout inside `CreatePlan` (observed with
-  identical `createTime`s), so a `NOT_STARTED` task can exist even though
-  bbcli never asked for one; SKILL.md tells the agent to check the rollout
-  when it matters.
+- **`change propose` stops at the issue and leaves what it created.** The
+  sequence is CreateSheet → CreatePlan (`--reason` becomes the `description` of
+  both the plan and the issue) → RunPlanChecks (its failure is ignored:
+  CreatePlan already starts checks server-side) → poll `GetPlanCheckRun` for at
+  most 10 s (announced once, not per tick: ten identical attribution lines
+  would bury the trace) → CreateIssue. An agent proposes and a person approves
+  and runs, so the issue is always opened; it was once left out as noise, which
+  left changes with nobody asked to approve them. It is opened only after the
+  checks pass: upstream opens it regardless, and an approver should not be sent
+  SQL known to be broken. Upstream can go on to CreateRollout; bbcli
+  deliberately does not. So there is no `--rollout`, no approval wait, and no
+  `approvalStatus` in the output. A failure at any step names every resource
+  created so far (`created so far: sheet=...`) and cleans up nothing — the
+  agent or a human decides. `nextAction` comes from the checks alone:
+  `HAND_OFF_ISSUE` (clean or warnings only; true whether or not the project
+  requires an approval), `WAIT_PLAN_CHECK` (still running — read the check run,
+  then send `createIssueArgs`; do not re-propose), `FIX_SQL_AND_RETRY` (an
+  error, or a run that failed outright and so verified nothing); none names an
+  approve or rollout call. There is no change-type flag: the server detects
+  MIGRATE vs SDL from the sheet content, and upstream's `changeType` parameter
+  is echoed but unused. Some deployments create the rollout inside `CreatePlan`
+  (observed with identical `createTime`s), so a `NOT_STARTED` task can exist
+  even though bbcli never asked for one; SKILL.md tells the agent to check the
+  rollout when it matters.
+
+- **SQL containing `******` is refused before anything is created**, as
+  upstream does. It is what a masked column reads back as, and an approver
+  cannot tell it from an intended value. Partial masks and hashes cannot be
+  recognised, so the help still warns about those.
 
 - **Field descriptions print with their continuation lines.** proto3 has no
   `required`, so the resource-name formats and constraints an agent must not

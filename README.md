@@ -182,7 +182,7 @@ lists only the flags.
 |---|---|
 | `query <database> <statement> [--file F] [--instance I] [--project P] [--limit N]` | Run one read-only statement (send writes through `change propose`; for a browser login the server refuses them here): resolves the database by name, picks the READ_ONLY data source, and flattens the rows into plain JSON with an exact `truncated` flag and the masked columns named |
 | `schema <database> [--instance I] [--project P] [--schema S] [--table T] [--include summary\|columns\|details]` | Schema of a database: a compact per-table overview, or one table with its columns, indexes and foreign keys (`--table` implies `--include details`) |
-| `change propose <database> (--sql TEXT \| --file F) --title T [--reason R]` | Sheet → plan → plan checks in one command, stopping at the plan (no issue, no rollout; open those with `api`). Reports the check verdict and `nextAction` |
+| `change propose <database> (--sql TEXT \| --file F) --title T [--reason R]` | Sheet → plan → plan checks → issue in one command. A person approves and runs it: no rollout is created. When a check fails, or is still running after 10 s, no issue is opened. Reports the check verdict, `links.issue` and `nextAction` |
 | `api <Service/Method> [--args JSON \| --args-file F]` | Direct Connect call, prints the JSON response; non-2xx exits 1 with the server's message |
 | `search [--service S \| --operation-id O \| --schema T]` | Offline API catalog (embedded OpenAPI spec) |
 | `install-skill [--dest F] [--force]` | Write the bundled agent skill (`SKILL.md`) to the agent's skills directory; default `~/.claude/skills/bytebase/SKILL.md` |
@@ -343,7 +343,8 @@ glance — lowercase came from Bytebase, uppercase from bbcli:
 `AMBIGUOUS_TABLE` and `QUERY_ERROR` each name what to change. The
 `*_CREATE_FAILED` codes from `change propose` also list what already exists
 (`created so far: sheet=...`) — nothing is rolled back, so those
-resources are yours to reuse or clean up.
+resources are yours to reuse. `MASKED_VALUE_IN_SQL` refuses a change that
+contains `******`, before anything is created.
 
 ## Limitations
 
@@ -370,7 +371,7 @@ The E2E script spins up an in-process mock of the OAuth2 endpoints and a
 Connect endpoint and `/mcp`, and verifies the full lifecycle: login (registration + PKCE
 + code exchange), `api` calls (args/args-file/error propagation), the friendly
 commands (`query` resolution and truncation, `schema` summary vs drill-down,
-the `change propose` chain stopping at the plan), 401-triggered refresh and
+the `change propose` chain stopping at the issue), 401-triggered refresh and
 replay, cross-process refresh-token adoption, logout/revocation, and the
 service-account login and its renewal.
 

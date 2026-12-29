@@ -184,9 +184,9 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ChangeAction {
-    /// Create sheet -> plan -> plan checks for one database and stop at the
-    /// plan (the first half of the MCP propose_database_change tool). No issue
-    /// or rollout is created
+    /// Submit SQL for one database for approval: sheet -> plan -> plan checks
+    /// -> issue (mirrors the MCP propose_database_change tool). A person
+    /// approves and runs it; no rollout is created
     #[command(after_long_help = help::CHANGE_PROPOSE)]
     #[command(group(clap::ArgGroup::new("sql_source").required(true).args(["sql", "file"])))]
     Propose {
@@ -199,7 +199,7 @@ enum ChangeAction {
         /// Read the SQL from a file, or "-" for stdin
         #[arg(long, conflicts_with = "sql")]
         file: Option<String>,
-        /// Title for the plan; what reviewers see first
+        /// Title for the plan and issue; what reviewers see first
         #[arg(long)]
         title: String,
         /// Narrow resolution to one instance: an id or instances/{id}
@@ -208,7 +208,7 @@ enum ChangeAction {
         /// Narrow resolution to one project: an id or projects/{id}
         #[arg(long)]
         project: Option<String>,
-        /// Context or ticket reference; becomes the plan description
+        /// Context or ticket reference; becomes the plan and issue description
         #[arg(long)]
         reason: Option<String>,
     },

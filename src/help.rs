@@ -66,26 +66,29 @@ pub const CHANGE_PROPOSE: &str = r#"Example:
     --title 'Add orders.note' --reason 'TICKET-1234'
 
 Output (JSON on stdout):
-  database, project, sheet, plan   Full resource names, usable with `bbcli api`.
-  planChecks                       status, summary and results of the checks.
-  links.plan                       Page to give the user.
-  nextAction                       What to do now:
-    CREATE_ISSUE       Checks passed (warnings allowed). Give the user
-                       links.plan. Open an issue only if they want a review now.
-    WAIT_PLAN_CHECK    Still checking. Read planChecks.planCheckRun in a moment
-                       with `bbcli api PlanService/GetPlanCheckRun`. Do not run
+  database, project, sheet, plan, issue
+                           Full resource names, usable with `bbcli api`.
+  planChecks               status, summary and results of the checks.
+  links.issue, links.plan  Pages to open in a browser.
+  nextAction               What to do now:
+    HAND_OFF_ISSUE     The issue is open. Give the user links.issue, to pass to
+                       whoever approves and runs the change, along with any
+                       warnings. You are done: do not approve it or run it.
+    WAIT_PLAN_CHECK    Still checking, so there is no issue yet. Read
+                       planChecks.planCheckRun in a moment with
+                       `bbcli api PlanService/GetPlanCheckRun`. Once it is DONE
+                       without errors, open the issue by passing createIssueArgs
+                       to `bbcli api IssueService/CreateIssue --args`. Do not run
                        propose again: it creates a second plan.
-    FIX_SQL_AND_RETRY  A check failed. Read planChecks.results, fix the SQL and
-                       propose again.
+    FIX_SQL_AND_RETRY  A check failed, so no issue was opened. Read
+                       planChecks.results, fix the SQL and propose again.
 
-To open the issue:
-  bbcli api IssueService/CreateIssue --args '{
-    "parent": "<project>",
-    "issue": {"title": "Add orders.note", "type": "DATABASE_CHANGE", "plan": "<plan>"}
-  }'
+Before you run it, tell the user the database, the SQL and, for an UPDATE or
+DELETE, how many rows it matches (`bbcli query` with the same WHERE). Put what
+the approver needs in --reason: why, the expected row count, how to undo it.
 
 Several databases, one change: skip this command. Create one sheet and one plan,
-with a spec per database, then open the issue as above.
+with a spec per database, then the issue.
   bbcli api SheetService/CreateSheet --args '{
     "parent": "<project>", "sheet": {"content": "<SQL in base64>"}
   }'
@@ -96,10 +99,15 @@ with a spec per database, then open the issue as above.
       {"id": "prod", "changeDatabaseConfig": {"targets": ["instances/prod/databases/shop"], "sheet": "<sheet>"}}
     ]}
   }'
+  bbcli api IssueService/CreateIssue --args '{
+    "parent": "<project>",
+    "issue": {"title": "Add orders.note", "type": "DATABASE_CHANGE", "plan": "<plan>"}
+  }'
   `targets` also takes a group: ["projects/{project}/databaseGroups/{group}"].
 
 Notes:
-  - Never put a masked value in the SQL: it would overwrite the real one.
+  - Never put a masked value in the SQL: it would overwrite the real one. Only
+    `******` is recognised and refused; `**rn**` or a hash is not.
   - Some servers create the rollout together with the plan. Nothing runs until
     someone starts its task. If the user wants no trace, check it with
     `bbcli api RolloutService/GetRollout --args '{"name": "<plan>/rollout"}'`
@@ -108,7 +116,8 @@ Notes:
     it is DONE.
 
 Errors:
-  [SHEET_CREATE_FAILED], [PLAN_CREATE_FAILED]
+  [MASKED_VALUE_IN_SQL]  Nothing was created. Ask the user for the real value.
+  [SHEET_CREATE_FAILED], [PLAN_CREATE_FAILED], [ISSUE_CREATE_FAILED]
       The Connect code quoted in the message is the cause. Whatever is listed
       after `created so far:` exists and stays: reuse it, or tell the user."#;
 
